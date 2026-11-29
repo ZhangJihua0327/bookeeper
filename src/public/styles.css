@@ -1021,6 +1021,23 @@ table.table {
   box-shadow: none;
 }
 
+/* 日期不是今天时给个显眼提示，避免连续录入记到别的日子 */
+.date-pill.is-off {
+  border-color: #ecc98b;
+  background: var(--warn-soft);
+}
+
+.date-pill.is-off > span {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.date-pill.is-off input {
+  background: transparent;
+  color: #7c4a03;
+  font-weight: 600;
+}
+
 .photo-strip {
   display: flex;
   align-items: center;

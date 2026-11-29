@@ -24,6 +24,19 @@ test("提示词在没有名单时也能用", () => {
   assert.match(prompt, /暂无名单/);
 });
 
+test("提示词不写死示例日期，并要求读不到日期就留空", () => {
+  const prompt = buildOcrPrompt({});
+  // 之前提示词里拿「11月18日」当例子，模型读不清日期时直接照抄，导致识别后日期全变成 11-18
+  assert.doesNotMatch(prompt, /11月18日|11-18|11\.18/);
+  assert.match(prompt, /空字符串/);
+  assert.match(prompt, /不要猜/);
+});
+
+test("模型没给日期时用今天，而不是编一个", () => {
+  assert.equal(normalizeOcrResult({ date: "", entries: [] }, { today: "2026-11-26" }).date, "2026-11-26");
+  assert.equal(normalizeOcrResult({ entries: [] }, { today: "2026-11-26" }).date, "2026-11-26");
+});
+
 test("extractJson 容忍代码块与前后废话", () => {
   assert.deepEqual(extractJson('```json\n{"a":1}\n```'), { a: 1 });
   assert.deepEqual(extractJson('好的，结果如下：{"a":2} 希望有帮助'), { a: 2 });

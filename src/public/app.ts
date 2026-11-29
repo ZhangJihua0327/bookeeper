@@ -314,7 +314,9 @@ function renderEntry() {
                 )
                 .join("")}
             </div>
-            <label class="date-pill">
+            <label class="date-pill${state.entry.date && state.entry.date !== meta.today ? " is-off" : ""}" title="${
+              state.entry.date && state.entry.date !== meta.today ? "不是今天，注意别记到别的日期" : "记录日期"
+            }">
               <span>日期</span>
               <input type="date" id="entry-date" value="${esc(state.entry.date || meta.today)}" />
             </label>
@@ -1048,6 +1050,9 @@ async function runOcr() {
   try {
     const result = await api<OcrResult>("/api/ocr", { method: "POST", body: { image: photo.dataUrl } });
     const drafts = result.entries || [];
+    // 日期只在照片上确实读到时才覆盖，并且要让用户看见它变了
+    const previousDate = state.entry.date;
+    const dateChanged = Boolean(result.date) && result.date !== previousDate;
     if (result.date) state.entry.date = result.date;
 
     const kept = state.entry.rows.filter((row) => !row.fromOcr && !rowIsEmpty(row));
@@ -1066,9 +1071,17 @@ async function runOcr() {
     );
 
     state.entry.rows = [...kept, ...mapped];
-    state.entry.photo = { dataUrl: "", status: `识别到 ${mapped.length} 条，核对后点保存`, busy: false };
+    state.entry.photo = {
+      dataUrl: "",
+      status: `识别到 ${mapped.length} 条 · 日期 ${state.entry.date}，核对后点保存`,
+      busy: false,
+    };
     renderEntry();
-    toast(`识别到 ${mapped.length} 条，请核对`);
+    toast(
+      dateChanged
+        ? `识别到 ${mapped.length} 条，日期按照片设为 ${state.entry.date}`
+        : `识别到 ${mapped.length} 条，请核对`,
+    );
   } catch (error) {
     state.entry.photo.busy = false;
     state.entry.photo.status = "";
