@@ -1186,6 +1186,11 @@ viewEntry.addEventListener("change", (event) => {
   const dateInput = closest<HTMLInputElement>(event.target, "#entry-date");
   if (dateInput) {
     state.entry.date = dateInput.value;
+    // 手改日期也立刻给提示：不是今天就标琥珀色
+    const pill = dateInput.closest(".date-pill");
+    const off = Boolean(dateInput.value) && dateInput.value !== state.meta!.today;
+    pill?.classList.toggle("is-off", off);
+    pill?.setAttribute("title", off ? "不是今天，注意别记到别的日期" : "记录日期");
     scheduleAmounts(0);
     return;
   }
