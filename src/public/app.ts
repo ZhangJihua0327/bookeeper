@@ -536,8 +536,7 @@ function updateAmountCells() {
   }
 }
 
-function updateTotals() {
-  const rows = state.entry.rows.filter((row) => !rowIsEmpty(row));
+function sumRows(rows: EntryRow[]) {
   let volume = 0;
   let amount = 0;
   for (const row of rows) {
@@ -548,11 +547,17 @@ function updateTotals() {
     const effective = override === "" ? row.auto : Number(override);
     if (Number.isFinite(Number(effective))) amount += Number(effective);
   }
+  return { count: rows.length, volume, amount };
+}
+
+function updateTotals() {
+  const rows = state.entry.rows.filter((row) => !rowIsEmpty(row));
+  const { count, volume, amount } = sumRows(rows);
 
   const node = $("#entry-totals");
   if (node) {
-    node.innerHTML = rows.length
-      ? `合计 <b>${rows.length}</b> 条 · <b>${fmt(volume, 2)}</b> 方 · <b>${fmt(amount)}</b> 元`
+    node.innerHTML = count
+      ? `合计 <b>${count}</b> 条 · <b>${fmt(volume, 2)}</b> 方 · <b>${fmt(amount)}</b> 元`
       : "";
   }
 
@@ -560,6 +565,67 @@ function updateTotals() {
   if (button && !button.disabled) {
     button.textContent = state.entry.editingId ? "保存修改" : rows.length > 1 ? `保存 ${rows.length} 条` : "保存";
   }
+}
+
+function formatDateZh(value: string) {
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  const weekday = "日一二三四五六"[date.getUTCDay()] || "";
+  return `${year} 年 ${month} 月 ${day} 日 · 周${weekday}`;
+}
+
+/** 入库前最后一步：把日期摆到最显眼的位置，点「确认录入」才真的写 */
+function confirmSave(summary: { date: string; count: number; volume: number; amount: number; editing: boolean }) {
+  const dialog = requiredElement("#save-dialog");
+  const today = state.meta?.today || "";
+  const isToday = summary.date === today;
+
+  closeSuggest();
+  requiredElement("#save-dialog-date").textContent = formatDateZh(summary.date);
+  const tag = requiredElement("#save-dialog-tag");
+  tag.textContent = isToday ? "今天" : "不是今天，确认一下";
+  dialog.querySelector(".dialog-date")?.classList.toggle("is-off", !isToday);
+  requiredElement("#save-dialog-summary").textContent = summary.editing
+    ? `改的是这一条 · ${fmt(summary.volume, 2)} 方 · ${fmt(summary.amount)} 元`
+    : `${summary.count} 条 · ${fmt(summary.volume, 2)} 方 · ${fmt(summary.amount)} 元`;
+
+  const ok = requiredElement<HTMLButtonElement>("#save-dialog-ok");
+  const cancel = requiredElement<HTMLButtonElement>("#save-dialog-cancel");
+  ok.textContent = summary.editing ? "确认保存" : `确认录入 ${summary.count} 条`;
+  dialog.classList.remove("hidden");
+  ok.focus();
+
+  return new Promise<boolean>((resolve) => {
+    const finish = (value: boolean) => {
+      dialog.classList.add("hidden");
+      ok.removeEventListener("click", onOk);
+      cancel.removeEventListener("click", onCancel);
+      dialog.removeEventListener("click", onBackdrop);
+      document.removeEventListener("keydown", onKey);
+      resolve(value);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onBackdrop = (event: Event) => {
+      if (event.target === dialog) finish(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        finish(false);
+        return;
+      }
+      if (event.key !== "Enter") return;
+      // 焦点在「返回修改」上时交给按钮自己处理
+      if (event.target instanceof Element && event.target.closest("#save-dialog-cancel")) return;
+      event.preventDefault();
+      finish(true);
+    };
+    ok.addEventListener("click", onOk);
+    cancel.addEventListener("click", onCancel);
+    dialog.addEventListener("click", onBackdrop);
+    document.addEventListener("keydown", onKey);
+  });
 }
 
 let amountTimer: number | undefined;
@@ -745,7 +811,21 @@ async function saveRows() {
       return;
     }
 
-    if (button) button.textContent = `保存 ${rows.length} 条…`;
+    // 检查都过了，再把日期摆出来让人确认一眼
+    if (button) {
+      button.disabled = false;
+      button.textContent = label;
+    }
+    const confirmed = await confirmSave({ ...sumRows(rows), date, editing: Boolean(editingId) });
+    if (!confirmed) {
+      toast("已取消，没有写入");
+      return;
+    }
+
+    if (button) {
+      button.disabled = true;
+      button.textContent = editingId ? "保存中…" : `保存 ${rows.length} 条…`;
+    }
     const payload = rows.map((row) => {
       const item: Record<string, unknown> = {
         scope: row.scope,

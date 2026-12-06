@@ -51,6 +51,22 @@
       </main>
     </div>
 
+    <div class="dialog hidden" id="save-dialog" role="dialog" aria-modal="true" aria-labelledby="save-dialog-title">
+      <div class="dialog-card">
+        <h2 class="dialog-title" id="save-dialog-title">确认日期和这批记录</h2>
+        <div class="dialog-date">
+          <span class="dialog-date-label">日期</span>
+          <b id="save-dialog-date">—</b>
+          <span class="dialog-date-tag" id="save-dialog-tag"></span>
+        </div>
+        <p class="dialog-summary" id="save-dialog-summary"></p>
+        <div class="dialog-actions">
+          <button class="btn" type="button" id="save-dialog-cancel">返回修改</button>
+          <button class="btn btn-primary" type="button" id="save-dialog-ok">确认录入</button>
+        </div>
+      </div>
+    </div>
+
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
     <script type="module" src="/app.js"></script>
