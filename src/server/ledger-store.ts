@@ -3,6 +3,12 @@ import type {
   RecordFilters, RecordInput, UnitPrice,
 } from "../shared/types.js";
 
+export interface BatchRecordItem {
+  /** 有 id 就是改，没有就是新增 */
+  id: number | null;
+  data: RecordInput;
+}
+
 export interface LedgerStore {
   ping(): Promise<boolean>;
   migrate(schemaSql: string): Promise<unknown>;
@@ -19,6 +25,8 @@ export interface LedgerStore {
   listRecords(filter?: RecordFilters): Promise<LedgerRecord[]>;
   getRecord(id: number): Promise<LedgerRecord | null>;
   createRecord(input: RecordInput): Promise<LedgerRecord | null>;
+  /** 一批记录要么全部写进去，要么一条都不写。返回写入后的 id。 */
+  saveRecords(items: BatchRecordItem[]): Promise<number[]>;
   updateRecord(id: number, input: RecordInput): Promise<LedgerRecord | null>;
   deleteRecord(id: number): Promise<boolean>;
 }

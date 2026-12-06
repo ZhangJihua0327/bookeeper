@@ -30,7 +30,7 @@ import type {
   DashboardData, DecoratedRecord, DictPatch, EvaluationData, Formulas, GroupBy, GroupTotals, LedgerRecord,
   MetaData, OcrResult, RecordFilters, RecordInput, SessionData,
 } from "../shared/types.js";
-import type { LedgerStore } from "./ledger-store.js";
+import type { BatchRecordItem, LedgerStore } from "./ledger-store.js";
 import { DEFAULT_FORMULAS } from "./seed.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -286,6 +286,55 @@ async function handleApi({ request, response, url, path, method, store, config, 
     const context = await loadContext(store, { scope: created.scope, limit: 1 });
     const decorated = decorate(created, context.formulas, context.priceIndex);
     json(response, 201, { ok: true, data: decorated });
+    return;
+  }
+
+  /**
+   * 批量录入：先把每一行都校验一遍，全部通过才在同一个事务里写库。
+   * 有一行不合格 → 400 + 每行的问题，库里一条都不会多。
+   */
+  if (method === "POST" && path === "/api/records/batch") {
+    const body = await readJson(request);
+    const rows = Array.isArray(body.rows) ? body.rows : null;
+    if (!rows) throw new HttpError(400, "批量保存要传 { rows: [...] }");
+    if (!rows.length) throw new HttpError(400, "没有要保存的记录");
+    if (rows.length > 200) throw new HttpError(400, "一次最多保存 200 条");
+
+    const formulas = { ...DEFAULT_FORMULAS, ...(await store.getFormulas()) };
+    const items: BatchRecordItem[] = [];
+    const problems: { index: number; error: string }[] = [];
+
+    rows.forEach((raw, index) => {
+      const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      try {
+        const empty = row.id === undefined || row.id === null || row.id === "";
+        const id = empty ? null : Number(row.id);
+        if (id !== null && (!Number.isInteger(id) || id <= 0)) throw new HttpError(400, "记录编号不正确");
+        items.push({ id, data: normalizeRecordInput(row, formulas) });
+      } catch (error) {
+        problems.push({ index, error: error instanceof Error ? error.message : String(error) });
+      }
+    });
+
+    if (problems.length) {
+      json(response, 400, {
+        ok: false,
+        error: `第 ${problems[0].index + 1} 行：${problems[0].error}${
+          problems.length > 1 ? `（共 ${problems.length} 行没通过）` : ""
+        }`,
+        code: "batch_invalid",
+        data: { problems },
+      });
+      return;
+    }
+
+    let ids: number[];
+    try {
+      ids = await store.saveRecords(items);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : String(error));
+    }
+    json(response, 201, { ok: true, data: { saved: ids.length, ids } });
     return;
   }
 
@@ -661,8 +710,8 @@ export function normalizeRecordInput(body: Record<string, unknown>, formulas: Fo
   };
 
   const errors = [];
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(data.entry_date) || Number.isNaN(Date.parse(data.entry_date))) {
-    errors.push("日期格式应为 YYYY-MM-DD");
+  if (!isValidDateText(data.entry_date)) {
+    errors.push("日期格式应为 YYYY-MM-DD（例如 2026-11-18）");
   }
 
   // 金额留空 → 用公式算；填了 → 以手填值为准
@@ -799,6 +848,17 @@ function json(response: ServerResponse, status: number, payload: unknown) {
 function dateOnly(value: string | null) {
   const text = String(value || "").trim();
   return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : "";
+}
+
+/** 2026-02-30 这种“格式对但日子不存在”的日期要挡掉 */
+export function isValidDateText(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  if (!year || !month || !day) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+  );
 }
 
 function clampDecimals(value: unknown) {

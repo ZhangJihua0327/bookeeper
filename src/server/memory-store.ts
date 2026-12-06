@@ -8,7 +8,7 @@ import type {
   DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput,
   RecordFilters, RecordInput, Scope, UnitPrice,
 } from "../shared/types.js";
-import type { LedgerStore } from "./ledger-store.js";
+import type { LedgerStore, BatchRecordItem } from "./ledger-store.js";
 
 export class MemoryStore implements LedgerStore {
   private dicts: DictItem[] = [];
@@ -156,6 +156,34 @@ export class MemoryStore implements LedgerStore {
     };
     this.records.push(row);
     return { ...row };
+  }
+
+  /** 和 MysqlStore 一样：先全部检查，再一起写，出错一条都不写。 */
+  async saveRecords(items: BatchRecordItem[]) {
+    const ids: number[] = [];
+    for (const [index, item] of items.entries()) {
+      if (item.id !== null && item.id !== undefined && !this.records.some((row) => row.id === Number(item.id))) {
+        throw new Error(`第 ${index + 1} 行：记录 #${item.id} 已经不存在了`);
+      }
+      ids.push(item.id ? Number(item.id) : this.recordId++);
+    }
+
+    for (const [index, item] of items.entries()) {
+      const input = item.data;
+      const patch = {
+        scope: input.scope,
+        entry_date: input.entry_date || "",
+        truck_model: input.truck_model || "",
+        customer_name: input.customer_name,
+        volume: Number(input.volume),
+        remark: input.remark || "",
+        amount_override: input.amount_override ?? null,
+      };
+      const existing = item.id ? this.records.find((row) => row.id === Number(item.id)) : null;
+      if (existing) Object.assign(existing, patch);
+      else this.records.push({ id: ids[index], ...patch });
+    }
+    return ids;
   }
 
   async updateRecord(id: number, input: RecordInput) {

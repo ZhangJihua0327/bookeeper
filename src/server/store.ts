@@ -8,7 +8,7 @@ import type {
   DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput, PriceMatch,
   RecordFilters, RecordInput, Scope, UnitPrice,
 } from "../shared/types.js";
-import type { LedgerStore } from "./ledger-store.js";
+import type { LedgerStore, BatchRecordItem } from "./ledger-store.js";
 
 type SqlParameter = string | number | boolean | null | SqlParameter[];
 
@@ -198,6 +198,51 @@ export class MysqlStore implements LedgerStore {
       ],
     );
     return this.getRecord(result.insertId);
+  }
+
+  /** 一个事务里写完这一批：中途出错全部回滚，不留下半批数据。 */
+  async saveRecords(items: BatchRecordItem[]) {
+    const ids: number[] = [];
+    const connection = await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      for (const [index, item] of items.entries()) {
+        const { data } = item;
+        const values = [
+          data.scope,
+          data.entry_date || null,
+          data.truck_model || "",
+          data.customer_name,
+          data.volume,
+          data.remark || "",
+          data.amount_override ?? null,
+        ];
+        if (item.id === null || item.id === undefined) {
+          const [result] = await connection.query<ResultSetHeader>(
+            `INSERT INTO records (scope, entry_date, truck_model, customer_name, volume, remark, amount_override)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            values,
+          );
+          ids.push(result.insertId);
+        } else {
+          const [existing] = await connection.query<RowDataPacket[]>("SELECT id FROM records WHERE id = ?", [item.id]);
+          if (!existing.length) throw new Error(`第 ${index + 1} 行：记录 #${item.id} 已经不存在了`);
+          await connection.query(
+            `UPDATE records SET scope = ?, entry_date = ?, truck_model = ?, customer_name = ?, volume = ?,
+              remark = ?, amount_override = ? WHERE id = ?`,
+            [...values, item.id],
+          );
+          ids.push(item.id);
+        }
+      }
+      await connection.commit();
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+    return ids;
   }
 
   async updateRecord(id: number, input: RecordInput) {

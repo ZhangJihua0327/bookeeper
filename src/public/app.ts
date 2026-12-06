@@ -2,7 +2,7 @@
 
 import type {
   DashboardData, DecoratedRecord, DictKind, DictOption, EvaluationData, GroupBy, GroupTotals, MetaData,
-  OcrResult, RecordFilters, RecordInput, RecordsData, Scope, ScopeDefinition, SessionData,
+  OcrResult, RecordFilters, RecordsData, Scope, ScopeDefinition, SessionData,
 } from "../shared/types.js";
 
 const TABS = ["board", "entry", "config"] as const;
@@ -34,6 +34,8 @@ interface EntryRow {
   uncertain: string[];
   raw: string;
   fromOcr: boolean;
+  /** 保存前检查出来的问题；有值就标红，且整批都不会入库 */
+  error: string;
 }
 
 interface AppState {
@@ -126,6 +128,19 @@ function shiftDate(dateString: string, days: number) {
   return ymd(date);
 }
 
+/** 接口报错时把 data 一起带出来，批量保存要靠它知道是哪几行没过 */
+class ApiError extends Error {
+  readonly status: number;
+  readonly data: unknown;
+
+  constructor(message: string, status: number, data: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.data = data;
+  }
+}
+
 async function api<T = unknown>(path: string, { method = "GET", body }: { method?: string; body?: unknown } = {}) {
   const headers = new Headers();
   const init: RequestInit = { method, credentials: "same-origin", headers, cache: "no-store" };
@@ -144,10 +159,10 @@ async function api<T = unknown>(path: string, { method = "GET", body }: { method
 
   if (response.status === 401) {
     showLogin();
-    throw new Error(payload.error || "请先登录");
+    throw new ApiError(payload.error || "请先登录", 401, payload.data);
   }
   if (!response.ok || payload.ok === false) {
-    throw new Error(payload.error || `请求失败（${response.status}）`);
+    throw new ApiError(payload.error || `请求失败（${response.status}）`, response.status, payload.data);
   }
   return payload.data as T;
 }
@@ -274,6 +289,7 @@ function makeRow(patch: Partial<EntryRow> = {}): EntryRow {
     uncertain: [],
     raw: "",
     fromOcr: false,
+    error: "",
     ...patch,
   };
 }
@@ -299,7 +315,7 @@ function renderEntry() {
             <p class="card-desc">${
               editing
                 ? "改完点右下角保存；想放弃就点“取消编辑”。"
-                : "手工填写，或者拍照 / 粘贴一张台账让 AI 先填好——都在同一张表里，核对后一起入库。"
+                : "手工填写，或者拍照 / 粘贴一张台账让 AI 先填好——都在同一张表里，核对后一起入库；只要有一行不过检查，整批都不会写进去。"
             }</p>
           </div>
           <div class="spacer"></div>
@@ -398,7 +414,7 @@ function photoStripHtml(ocr: MetaData["ocr"]) {
   `;
 }
 
-function rowHtml(row: EntryRow, scopes: ScopeDefinition[]) {
+function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
   const scope = scopeDef(row.scope);
   const modelRequired = scope.fields.find((field) => field.key === "truck_model")?.required;
   const flag =
@@ -409,7 +425,7 @@ function rowHtml(row: EntryRow, scopes: ScopeDefinition[]) {
       : "";
 
   return `
-    <tr data-row="${row.uid}" class="${row.id ? "is-editing" : ""}">
+    <tr data-row="${row.uid}" class="${row.id ? "is-editing" : ""}${row.error ? " is-invalid" : ""}">
       <td data-label="表">
         <select class="scope-select" data-uid="${row.uid}" data-field="scope">
           ${scopes
@@ -452,6 +468,13 @@ function rowHtml(row: EntryRow, scopes: ScopeDefinition[]) {
         <button class="btn btn-sm btn-ghost row-del" type="button" data-remove="${row.uid}" title="删除这一行">✕</button>
       </td>
     </tr>
+    ${
+      row.error
+        ? `<tr class="row-error" data-error-for="${row.uid}"><td colspan="7"><b>第 ${index + 1} 行</b> ${esc(
+            row.error,
+          )}</td></tr>`
+        : ""
+    }
   `;
 }
 
@@ -483,7 +506,7 @@ function renderRows() {
             <th></th>
           </tr>
         </thead>
-        <tbody>${state.entry.rows.map((row) => rowHtml(row, scopes)).join("")}</tbody>
+        <tbody>${state.entry.rows.map((row, index) => rowHtml(row, scopes, index)).join("")}</tbody>
       </table>
     </div>
   `;
@@ -622,6 +645,72 @@ async function rememberDicts(row: EntryRow) {
   }
 }
 
+function dateIsValid(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+/** 保存前的逐行检查：只要有一行不过，整批都不入库。 */
+function entryRowChecks(row: EntryRow, date: string) {
+  const problems: string[] = [];
+  const scope = scopeDef(row.scope);
+
+  if (!dateIsValid(date)) problems.push("日期不对（应形如 2026-11-18）");
+
+  const required: [keyof EntryRow & ("customer_name" | "truck_model" | "remark"), string][] = [
+    ["customer_name", "客户名称"],
+    ["truck_model", "车型"],
+    ["remark", "备注"],
+  ];
+  for (const [key, label] of required) {
+    if (!scope.fields.some((field) => field.key === key && field.required)) continue;
+    if (!String(row[key] ?? "").trim()) problems.push(`${label}没填`);
+  }
+
+  const volumeText = String(row.volume).trim();
+  if (volumeText === "") {
+    if (!(Number(row.autoVolume) > 0)) problems.push("方量没填，备注里也没算式可用");
+  } else {
+    const volume = Number(volumeText);
+    if (!Number.isFinite(volume) || volume <= 0) problems.push("方量要大于 0");
+  }
+
+  const override = String(row.amount_override).trim();
+  if (override !== "") {
+    const amount = Number(override);
+    if (!Number.isFinite(amount) || amount < 0) problems.push("手填金额要是不小于 0 的数字");
+  } else if (row.autoError) {
+    problems.push("金额算不出来，先检查公式和单价");
+  }
+
+  return problems;
+}
+
+function markRowProblems(problems: { index: number; error: string }[], rows: EntryRow[]) {
+  for (const row of state.entry.rows) row.error = "";
+  for (const problem of problems) {
+    const row = rows[problem.index];
+    if (row) row.error = problem.error;
+  }
+  renderRows();
+  scheduleAmounts(0);
+
+  const first = rows.find((row) => row.error);
+  if (!first) return;
+  const tr = $(`tr[data-row="${first.uid}"]`);
+  tr?.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+
+/** 一动这一行就把红条撤掉，改完保存时会重新按最新内容检查 */
+function clearRowError(row: EntryRow) {
+  if (!row.error) return;
+  row.error = "";
+  $(`tr[data-row="${row.uid}"]`)?.classList.remove("is-invalid");
+  $(`tr[data-error-for="${row.uid}"]`)?.remove();
+}
+
 async function saveRows() {
   const meta = state.meta;
   if (!meta) return;
@@ -632,53 +721,72 @@ async function saveRows() {
   }
 
   const button = $<HTMLButtonElement>("#save-rows");
-  if (button) button.disabled = true;
+  const label = button?.textContent || "保存";
+  const editingId = state.entry.editingId;
+  if (button) {
+    button.disabled = true;
+    button.textContent = "检查中…";
+  }
 
-  const date = state.entry.date || meta.today;
-  let saved = 0;
-  const failed: { row: EntryRow; error: string }[] = [];
+  try {
+    // 先把方量 / 金额算完，检查时用的才是最新的数字
+    await computeAmounts();
 
-  for (const row of rows) {
-    const payload: Omit<RecordInput, "volume" | "amount_override"> &
-      Partial<Pick<RecordInput, "volume" | "amount_override">> = {
-      scope: row.scope,
-      entry_date: date,
-      customer_name: row.customer_name.trim(),
-      truck_model: row.truck_model.trim(),
-      remark: row.remark.trim(),
-    };
-    if (String(row.volume).trim() !== "") payload.volume = Number(row.volume);
-    if (String(row.amount_override).trim() !== "") payload.amount_override = Number(row.amount_override);
+    const date = state.entry.date || meta.today;
+    const problems: { index: number; error: string }[] = [];
+    rows.forEach((row, index) => {
+      const found = entryRowChecks(row, date);
+      if (found.length) problems.push({ index, error: found.join("；") });
+    });
 
-    try {
-      if (row.id) await api(`/api/records/${row.id}`, { method: "PUT", body: payload });
-      else await api("/api/records", { method: "POST", body: payload });
-      saved += 1;
-      await rememberDicts(row);
-    } catch (error) {
-      failed.push({ row, error: errorMessage(error) });
+    if (problems.length) {
+      markRowProblems(problems, rows);
+      toast(`有 ${problems.length} 行没通过检查，已标红；全部改好才能录入`, true);
+      return;
+    }
+
+    if (button) button.textContent = `保存 ${rows.length} 条…`;
+    const payload = rows.map((row) => {
+      const item: Record<string, unknown> = {
+        scope: row.scope,
+        entry_date: date,
+        customer_name: row.customer_name.trim(),
+        truck_model: row.truck_model.trim(),
+        remark: row.remark.trim(),
+      };
+      if (row.id) item.id = row.id;
+      if (String(row.volume).trim() !== "") item.volume = Number(row.volume);
+      if (String(row.amount_override).trim() !== "") item.amount_override = Number(row.amount_override);
+      return item;
+    });
+
+    const result = await api<{ saved: number }>("/api/records/batch", { method: "POST", body: { rows: payload } });
+    for (const row of rows) void rememberDicts(row);
+
+    state.entry.rows = [makeRow()];
+    state.entry.editingId = null;
+    state.entry.photo = { dataUrl: "", status: "", busy: false };
+    renderEntry();
+    toast(
+      editingId
+        ? `已保存修改 #${editingId}`
+        : `已录入 ${result?.saved ?? rows.length} 条${date !== meta.today ? ` · 日期 ${date}` : ""}`,
+    );
+  } catch (error) {
+    const data = error instanceof ApiError ? (error.data as { problems?: { index: number; error: string }[] }) : null;
+    const found = Array.isArray(data?.problems) ? data.problems : [];
+    if (found.length) {
+      markRowProblems(found, rows);
+      toast(`第 ${found[0].index + 1} 行没通过：${found[0].error}（这一批都没入库）`, true);
+    } else {
+      toast(errorMessage(error), true);
+    }
+  } finally {
+    if (button?.isConnected) {
+      button.disabled = false;
+      button.textContent = label;
     }
   }
-
-  if (button) button.disabled = false;
-
-  if (failed.length) {
-    const position = state.entry.rows.findIndex((row) => row.uid === failed[0].row.uid) + 1;
-    toast(`${saved ? `已保存 ${saved} 条；` : ""}第 ${position} 行失败：${failed[0].error}`, true);
-    const keep = new Set(failed.map((item) => item.row.uid));
-    state.entry.rows = state.entry.rows.filter((row) => keep.has(row.uid));
-    state.entry.editingId = null;
-    renderRows();
-    scheduleAmounts(0);
-    if (saved) refreshRecent();
-    return;
-  }
-
-  toast(`已保存 ${saved} 条`);
-  state.entry.rows = [makeRow()];
-  state.entry.editingId = null;
-  state.entry.photo = { dataUrl: "", status: "", busy: false };
-  renderEntry();
 }
 
 function loadRecordIntoEntry(record: DecoratedRecord) {
@@ -1173,6 +1281,7 @@ viewEntry.addEventListener("input", (event) => {
 
   const field = input.dataset.field;
   applyRowInput(row, field, input.value);
+  clearRowError(row);
 
   if (field === "amount_override") {
     updateAmountCells();
@@ -1209,6 +1318,7 @@ viewEntry.addEventListener("change", (event) => {
   if (!row) return;
 
   applyRowInput(row, input.dataset.field, input.value);
+  clearRowError(row);
   if (input.dataset.field === "scope") renderRows();
   scheduleAmounts(0);
 });

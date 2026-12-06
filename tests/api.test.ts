@@ -406,3 +406,84 @@ test("同一天按车型字面顺序排列，没填车型的排当天最后", as
     ["一号", "二号", "三号", ""],
   );
 });
+
+test("批量录入：有一行不合格就一条都不写", async () => {
+  const before = await request<RecordsData>("/api/records?from=2026-12-01&to=2026-12-01");
+  assert.equal(before.json?.data?.total, 0);
+
+  const res = await request<{ problems: { index: number; error: string }[] }>("/api/records/batch", {
+    method: "POST",
+    body: {
+      rows: [
+        { scope: "pump", entry_date: "2026-12-01", truck_model: "二号", customer_name: "贾建", volume: 20 },
+        { scope: "pump", entry_date: "2026-12-01", truck_model: "三号", customer_name: "", volume: 10 },
+        { scope: "mixer", entry_date: "2026-12-01", customer_name: "朱水波", volume: 12, remark: "" },
+      ],
+    },
+  });
+  assert.equal(res.status, 400);
+  assert.equal(res.json?.code, "batch_invalid");
+  const problems = res.json?.data?.problems ?? [];
+  assert.deepEqual(problems.map((item) => item.index), [1, 2]);
+  assert.match(problems[0]?.error ?? "", /客户名称不能为空/);
+  assert.match(problems[1]?.error ?? "", /备注不能为空/);
+  assert.match(res.json?.error ?? "", /第 2 行/);
+
+  const after = await request<RecordsData>("/api/records?from=2026-12-01&to=2026-12-01");
+  assert.equal(after.json?.data?.total, 0, "校验没过时库里不应该多出记录");
+});
+
+test("批量录入：全部通过才一起写库，也能一起改", async () => {
+  const created = await request<{ saved: number; ids: number[] }>("/api/records/batch", {
+    method: "POST",
+    body: {
+      rows: [
+        { scope: "pump", entry_date: "2026-12-01", truck_model: "二号", customer_name: "贾建", volume: 20 },
+        { scope: "pump", entry_date: "2026-12-01", truck_model: "三号", customer_name: "贾建", volume: 30 },
+        { scope: "mixer", entry_date: "2026-12-01", customer_name: "朱水波", volume: 12, remark: "12" },
+      ],
+    },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.json?.data?.saved, 3);
+  const ids = created.json?.data?.ids ?? [];
+  assert.equal(ids.length, 3);
+
+  const list = await request<RecordsData>("/api/records?from=2026-12-01&to=2026-12-01");
+  assert.equal(list.json?.data?.total, 3);
+  assert.equal(list.json?.data?.rows.reduce((sum, row) => sum + row.volume, 0), 62);
+
+  const edit = await request<{ saved: number }>("/api/records/batch", {
+    method: "POST",
+    body: {
+      rows: [
+        { id: ids[0], scope: "pump", entry_date: "2026-12-01", truck_model: "二号", customer_name: "贾建", volume: 22 },
+        { id: ids[1], scope: "pump", entry_date: "2026-12-01", truck_model: "三号", customer_name: "贾建", volume: 33 },
+      ],
+    },
+  });
+  assert.equal(edit.status, 201);
+  assert.equal(edit.json?.data?.saved, 2);
+
+  const after = await request<RecordsData>("/api/records?from=2026-12-01&to=2026-12-01");
+  assert.equal(after.json?.data?.rows.reduce((sum, row) => sum + row.volume, 0), 67);
+});
+
+test("批量录入：不存在的日期和记录都会被挡下", async () => {
+  const badDate = await request("/api/records/batch", {
+    method: "POST",
+    body: { rows: [{ scope: "pump", entry_date: "2026-02-30", truck_model: "二号", customer_name: "贾建", volume: 10 }] },
+  });
+  assert.equal(badDate.status, 400);
+  assert.match(badDate.json?.error ?? "", /日期/);
+
+  const missing = await request("/api/records/batch", {
+    method: "POST",
+    body: { rows: [{ id: 999999, scope: "pump", entry_date: "2026-12-02", truck_model: "二号", customer_name: "贾建", volume: 10 }] },
+  });
+  assert.equal(missing.status, 400);
+  assert.match(missing.json?.error ?? "", /不存在/);
+
+  const empty = await request("/api/records/batch", { method: "POST", body: { rows: [] } });
+  assert.equal(empty.status, 400);
+});
