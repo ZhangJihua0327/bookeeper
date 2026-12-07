@@ -19,5 +19,8 @@ secrets/
 .vscode/
 .qoder/
 
+# 导出的对账文件（不进仓库）
+exports/
+
 *.log
 npm-debug.log*
