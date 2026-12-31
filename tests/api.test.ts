@@ -3,9 +3,9 @@ import http from "node:http";
 import test, { after, before } from "node:test";
 
 import type {
-  DashboardData, DecoratedRecord, DictOption, EvaluationData, MetaData, RecordsData, SessionData,
+  DashboardData, DecoratedRecord, DictOption, EvaluationData, MetaData, OcrResult, RecordsData, SessionData,
 } from "../src/shared/types.js";
-import { createApp } from "../src/server/app.js";
+import { createApp, todayInZone } from "../src/server/app.js";
 import { MemoryStore } from "../src/server/memory-store.js";
 import { migrateAndSeed } from "../src/server/seed.js";
 
@@ -207,6 +207,81 @@ test("CSV 导出带 BOM 与表头", async () => {
   const text = new TextDecoder("utf-8").decode(bytes);
   assert.match(text, /表,日期,车型,客户名称,方量,单价,金额,备注/);
   assert.match(text, /泵车,2026-11-15,三号,贾建,35,30,1050/);
+});
+
+test("看板和 CSV 默认覆盖筛选后全部记录，明细默认 5000 条，显式 limit 仍生效", async (t) => {
+  const archive = new MemoryStore();
+  const row = {
+    scope: "pump" as const, entry_date: "2031-05-01", truck_model: "一号",
+    customer_name: "示例甲厂", volume: 1, remark: "", amount_override: 2,
+  };
+  await archive.createRecord({ ...row, entry_date: "2031-04-30" });
+  await archive.createRecord({ ...row, remark: "最早一笔", volume: 3, amount_override: 7 });
+  for (let i = 0; i < 5000; i++) await archive.createRecord(row);
+  t.mock.method(store, "listRecords", archive.listRecords.bind(archive));
+
+  const query = "?from=2031-05-01";
+  const board = await request<DashboardData>("/api/dashboard" + query);
+  assert.equal(board.json?.data?.kpi.count, 5001);
+  assert.equal(board.json?.data?.kpi.volume, 5003);
+  assert.equal(board.json?.data?.kpi.amount, 10007);
+  assert.equal(board.json?.data?.groups.customer[0].count, 5001);
+  const csv = await request("/api/export.csv" + query);
+  assert.equal(csv.text.split("\r\n").length, 5002);
+  assert.match(csv.text, /最早一笔/);
+  const list = await request<RecordsData>("/api/records" + query);
+  assert.equal(list.json?.data?.total, 5000);
+
+  const limited = query + "&limit=2";
+  assert.equal((await request<DashboardData>("/api/dashboard" + limited)).json?.data?.kpi.count, 2);
+  assert.equal((await request("/api/export.csv" + limited)).text.split("\r\n").length, 3);
+  assert.equal((await request<RecordsData>("/api/records" + limited)).json?.data?.total, 2);
+});
+
+test("新增和修改单价均拒绝空值，接受明确的零元", async () => {
+  const fields = { scope: "pump", customer_name: "示例乙厂", truck_model: "*" };
+  const create = await request<{ id: number }>("/api/prices", {
+    method: "POST", body: { ...fields, price: 0 },
+  });
+  assert.equal(create.status, 201);
+  const id = create.json?.data?.id;
+  assert.ok(id);
+  const path = `/api/prices/${id}`;
+  for (const price of [undefined, null, "", "   ", false, []]) {
+    const body = { ...fields, price };
+    assert.equal((await request("/api/prices", { method: "POST", body })).status, 400);
+    assert.equal((await request(path, { method: "PUT", body })).status, 400);
+  }
+  const update = await request(path, { method: "PUT", body: { ...fields, price: "0" } });
+  assert.equal(update.status, 200);
+  assert.equal((await store.listPrices()).find((item) => item.id === id)?.price, 0);
+  await store.deletePrice(id);
+});
+
+test("图片识别校验基准日期，未传时使用服务端业务日期", async (t) => {
+  const previousKey = config.dashscope.apiKey;
+  config.dashscope.apiKey = "test-only";
+  t.after(() => { config.dashscope.apiKey = previousKey; });
+  const originalFetch = fetch;
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (url.startsWith(base + "/")) return originalFetch(url, init);
+    calls++;
+    return Response.json({ choices: [{ message: { content: '{"date":"03-09","entries":[]}' } }] });
+  });
+
+  const image = "data:image/jpeg;base64,AAAA";
+  for (const date of ["2031-02-29", "2030-3-9", "", null, ["2030-03-09"]]) {
+    const res = await request("/api/ocr", { method: "POST", body: { image, date } });
+    assert.equal(res.status, 400);
+    assert.match(res.json?.error ?? "", /日期/);
+  }
+  assert.equal(calls, 0);
+  const dated = await request<OcrResult>("/api/ocr", { method: "POST", body: { image, date: "2032-02-29" } });
+  assert.equal(dated.json?.data?.date, "2032-03-09");
+  const undated = await request<OcrResult>("/api/ocr", { method: "POST", body: { image } });
+  assert.equal(undated.json?.data?.date, todayInZone(config.timeZone).slice(0, 4) + "-03-09");
+  assert.equal(calls, 2);
 });
 
 test("改单价后金额实时变化", async () => {
@@ -467,6 +542,25 @@ test("批量录入：全部通过才一起写库，也能一起改", async () =>
 
   const after = await request<RecordsData>("/api/records?from=2026-12-01&to=2026-12-01");
   assert.equal(after.json?.data?.rows.reduce((sum, row) => sum + row.volume, 0), 67);
+});
+
+test("同一批次重复更新同一编号时，整批不写入", async () => {
+  const row = {
+    scope: "pump" as const, entry_date: "2032-04-10", truck_model: "一号",
+    customer_name: "示例丙厂", volume: 5, remark: "", amount_override: null,
+  };
+  const { id } = await store.createRecord(row);
+  const res = await request<{ problems: { index: number }[] }>("/api/records/batch", {
+    method: "POST",
+    body: { rows: [{ ...row, id, volume: 7 }, row, { ...row, id: String(id), volume: 9 }] },
+  });
+  assert.equal(res.status, 400);
+  assert.equal(res.json?.code, "batch_invalid");
+  assert.match(res.json?.error ?? "", /重复/);
+  assert.equal(res.json?.data?.problems[0].index, 2);
+  assert.equal((await store.getRecord(id))?.volume, 5);
+  assert.equal((await store.listRecords({ customer: row.customer_name })).length, 1);
+  await store.deleteRecord(id);
 });
 
 test("批量录入：不存在的日期和记录都会被挡下", async () => {

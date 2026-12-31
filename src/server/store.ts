@@ -165,11 +165,11 @@ export class MysqlStore implements LedgerStore {
 
   async listRecords(filter: RecordFilters = {}) {
     const { where, params } = buildRecordFilter(filter);
-    const limit = Math.min(Math.max(Number(filter.limit) || 5000, 1), 20000);
+    const limit = filter.limit === null ? null : Math.min(Math.max(Number(filter.limit) || 5000, 1), 20000);
     const rows = await this.query<RecordRow>(
       `SELECT id, scope, entry_date, truck_model, customer_name, volume, remark, amount_override
-       FROM records ${where} ORDER BY entry_date IS NULL, entry_date DESC, id DESC LIMIT ?`,
-      [...params, limit],
+       FROM records ${where} ORDER BY entry_date IS NULL, entry_date DESC, id DESC${limit === null ? "" : " LIMIT ?"}`,
+      limit === null ? params : [...params, limit],
     );
     return rows.map(normalizeRecord);
   }

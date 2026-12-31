@@ -218,7 +218,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
   }
 
   if (method === "GET" && path === "/api/dashboard") {
-    const filters = readFilters(url);
+    const filters = readFilters(url, { allByDefault: true });
     const context = await loadContext(store, filters);
     const rows = context.records.map((row) => decorate(row, context.formulas, context.priceIndex));
     json(response, 200, { ok: true, data: buildDashboard(rows, context) });
@@ -226,7 +226,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
   }
 
   if (method === "GET" && path === "/api/export.csv") {
-    const filters = readFilters(url);
+    const filters = readFilters(url, { allByDefault: true });
     const context = await loadContext(store, filters);
     const rows = context.records.map((row) => decorate(row, context.formulas, context.priceIndex));
     const csv = buildCsv(rows);
@@ -245,6 +245,10 @@ async function handleApi({ request, response, url, path, method, store, config, 
     }
 
     const body = await readJson(request, 8 * 1024 * 1024);
+    const date = body.date;
+    if (date !== undefined && (typeof date !== "string" || !isValidDateText(date))) {
+      throw new HttpError(400, "识别基准日期必须是有效的 YYYY-MM-DD 日期");
+    }
     const image = String(body.image || "");
     const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/i.exec(image);
     if (!match) throw new HttpError(400, "请上传 JPEG / PNG / WebP 图片");
@@ -264,7 +268,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
           customers: dicts.filter((item) => item.kind === "customer").map((item) => item.label),
           truckModels: dicts.filter((item) => item.kind === "truck_model").map((item) => item.label),
         },
-        today: todayInZone(config.timeZone),
+        today: date ?? todayInZone(config.timeZone),
         timeoutMs: config.dashscope.timeoutMs,
       });
     } catch (error) {
@@ -302,6 +306,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
 
     const formulas = { ...DEFAULT_FORMULAS, ...(await store.getFormulas()) };
     const items: BatchRecordItem[] = [];
+    const seenIds = new Set<number>();
     const problems: { index: number; error: string }[] = [];
 
     rows.forEach((raw, index) => {
@@ -310,6 +315,10 @@ async function handleApi({ request, response, url, path, method, store, config, 
         const empty = row.id === undefined || row.id === null || row.id === "";
         const id = empty ? null : Number(row.id);
         if (id !== null && (!Number.isInteger(id) || id <= 0)) throw new HttpError(400, "记录编号不正确");
+        if (id !== null) {
+          if (seenIds.has(id)) throw new HttpError(400, `同一批次不能重复修改记录 #${id}`);
+          seenIds.add(id);
+        }
         items.push({ id, data: normalizeRecordInput(row, formulas) });
       } catch (error) {
         problems.push({ index, error: error instanceof Error ? error.message : String(error) });
@@ -440,8 +449,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
     const body = await readJson(request);
     const scope = String(body.scope || "");
     if (!isScope(scope)) throw new HttpError(400, "表类型不正确");
-    const price = Number(body.price);
-    if (!Number.isFinite(price) || price < 0) throw new HttpError(400, "单价必须是不小于 0 的数字");
+    const price = readPrice(body.price);
     const saved = await store.savePrice({
       scope,
       customer_name: String(body.customer_name || "*").trim() || "*",
@@ -462,8 +470,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
   }
   if (priceMatch && method === "PUT") {
     const body = await readJson(request);
-    const price = Number(body.price);
-    if (!Number.isFinite(price) || price < 0) throw new HttpError(400, "单价必须是不小于 0 的数字");
+    const price = readPrice(body.price);
     const saved = await store.savePrice({
       id: Number(priceMatch[1]),
       customer_name: String(body.customer_name || "*").trim() || "*",
@@ -750,7 +757,16 @@ export function normalizeRecordInput(body: Record<string, unknown>, formulas: Fo
   return data;
 }
 
-function readFilters(url: URL): RecordFilters {
+function readPrice(value: unknown) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) {
+    throw new HttpError(400, "请填写单价，零元请填写 0");
+  }
+  const price = Number(value);
+  if (!Number.isFinite(price) || price < 0) throw new HttpError(400, "单价必须是不小于 0 的数字");
+  return price;
+}
+
+function readFilters(url: URL, { allByDefault = false } = {}): RecordFilters {
   const params = url.searchParams;
   const scope = params.get("scope");
   return {
@@ -760,7 +776,9 @@ function readFilters(url: URL): RecordFilters {
     customer: (params.get("customer") || "").trim(),
     model: (params.get("model") || "").trim(),
     q: (params.get("q") || "").trim(),
-    limit: Math.min(Number(params.get("limit")) || 5000, 20000),
+    limit: allByDefault && !params.has("limit")
+      ? null
+      : Math.min(Math.max(Math.trunc(Number(params.get("limit")) || 5000), 1), 20000),
   };
 }
 

@@ -16,14 +16,39 @@ interface OcrDicts {
   truckModels?: string[];
 }
 
-export function buildOcrPrompt({ customers = [], truckModels = [] }: OcrDicts = {}) {
+function calendarDate(year: number, month: number, day: number) {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return "";
+  return date.toISOString().slice(0, 10);
+}
+
+function referenceYear(today: string) {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(today)) {
+    const [year, month, day] = today.split("-").map(Number);
+    if (calendarDate(year, month, day)) return year;
+  }
+  return new Date().getFullYear();
+}
+
+/** 只补年份。缺少月、日任一项时留空，让前端保留已选日期。 */
+function photoDate(value: unknown, today: string) {
+  if (typeof value !== "string") return "";
+  const text = value.trim();
+  if (!/^(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]?$/.test(text) &&
+      !/^(?:\d{4}([./-])\d{1,2}\1|\d{1,2}[./-])\d{1,2}$/.test(text)) return "";
+  const parts = text.replace(/[日号]$/, "").split(/[年月./-]/).map(Number);
+  const [year, month, day] = parts.length === 2 ? [referenceYear(today), ...parts] : parts;
+  return calendarDate(year, month, day);
+}
+
+export function buildOcrPrompt({ customers = [], truckModels = [] }: OcrDicts = {}, today = "") {
   const customerHint = customers.length ? `客户：${customers.join("、")}` : "客户：（暂无名单）";
   const modelHint = truckModels.length ? `车型：${truckModels.join("、")}` : "车型：（暂无名单）";
 
   return `你是混凝土运输记账的录入员。用户会给你一张手写台账照片，你只负责把内容转成结构化 JSON，不要解释、不要寒暄。
 
 台账的样子：
-- 顶部写一行日期，只有「月日」，写法可能是「3月7日」「3.7」「7/3」；有的页干脆没写日期。
+- 顶部可能写年月日、月日，或没有日期。
 - 上半部分：泵车作业，每行带编号 ①②③ 不一定按照顺序，格式是「圈数字->汉字的几号泵 客户 施工地点 方量」，例如「一号 亿德鑫 板墙 8方」。
 - 下半部分：搅拌车运输，没有编号，格式是「客户 每车方量×车数 司机姓氏」，例如「朱水波 12×3 姜」。
 
@@ -33,7 +58,7 @@ ${modelHint}
 
 只输出严格 JSON，不要 markdown 代码块：
 {
-  "date": "照片顶部真实写着的日期 YYYY-MM-DD；照片上没有日期就填空字符串，不要猜",
+  "date": "照片写了年月日就填 YYYY-MM-DD，只有月日就填 MM-DD，没有日期就填空字符串，不要猜",
   "entries": [
     {
       "table": "pump" 或 "mixer",
@@ -54,13 +79,13 @@ ${modelHint}
 3. 「8+3」是加法，不要改写成「8×3」或「8×3 姜」；「8×2」才是乘法。
 4. 数字照实读，不要把 3.5 读成 35、也不要反过来；看不清就写进 uncertain 并给出最可能的值。
 5. 客户名优先用参考名单里字形最接近的那个；认不出的字用「?」代替并写进 uncertain。
-6. 日期只有「月日」时，年份用 2026。
+6. 日期只有「月日」时，只输出 MM-DD，系统会按 ${referenceYear(today)} 年补全年份。照片明确写了年份则保留原年。
 7. 被划掉的内容不要输出；不要臆造不存在的行。
 8. **手写会换行**：一条记录常因写不下而折到下一行，要把它并回同一条，不要拆成新行。
    - 典型情况：上一行行尾只写了「8」、下一行单独写「5方」，应读成 **85 方**，并把 raw 写成两行拼起来；
    - 8 和 5、3 和 5 最容易混，逐位核对。
 9. **搅拌车部分同一客户常有 2～3 行**（不同司机）。只读到一行就结束是最常见的漏识别，请把该客户名下的每一行都读出来、逐行输出。
-10. **日期只抄照片上的**：date 必须是照片顶部真实写着的日期，只有月日就补 2026 年；照片上没有日期、被裁掉或看不清，date 一律填空字符串 ""，**绝对不要**用示例日期、也不要拿今天凑数。
+10. **日期只抄照片上的**：照片上没有日期、日期被裁掉、看不清或无效，date 一律填空字符串 ""，不要拿今天凑数。
 11. 不确定就降低 confidence，不要为了凑数而猜。`;
 }
 
@@ -86,7 +111,7 @@ export function normalizeOcrResult(raw: unknown, { today = "" } = {}): OcrResult
   if (!raw || typeof raw !== "object") throw new Error("识别结果为空");
 
   const ledger = raw as { date?: unknown; entries?: unknown };
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(String(ledger.date || "")) ? String(ledger.date) : today;
+  const date = photoDate(ledger.date, today);
 
   const entries: OcrEntry[] = [];
   const rows: unknown[] = Array.isArray(ledger.entries) ? ledger.entries : [];
@@ -207,7 +232,7 @@ export async function recognizeLedger({
   const payload = {
     model,
     messages: [
-      { role: "system", content: buildOcrPrompt(dicts) },
+      { role: "system", content: buildOcrPrompt(dicts, today) },
       {
         role: "user",
         content: [

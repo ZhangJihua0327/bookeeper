@@ -32,9 +32,12 @@ test("提示词不写死示例日期，并要求读不到日期就留空", () =>
   assert.match(prompt, /不要猜/);
 });
 
-test("模型没给日期时用今天，而不是编一个", () => {
-  assert.equal(normalizeOcrResult({ date: "", entries: [] }, { today: "2026-11-26" }).date, "2026-11-26");
-  assert.equal(normalizeOcrResult({ entries: [] }, { today: "2026-11-26" }).date, "2026-11-26");
+test("照片缺日期时保持空字符串，即使传入了今天", () => {
+  const options = { today: "2032-01-02" };
+  assert.equal(normalizeOcrResult({ entries: [] }, options).date, "");
+  for (const date of ["", "   ", null, ["2032-01-01"]]) {
+    assert.equal(normalizeOcrResult({ date }, options).date, "");
+  }
 });
 
 test("extractJson 容忍代码块与前后废话", () => {
@@ -68,9 +71,42 @@ test("normalizeOcrResult 归一化字段并过滤脏数据", () => {
   assert.equal(result.entries[2].confidence, 1);
 });
 
-test("normalizeOcrResult 日期非法时回退到今天", () => {
-  const result = normalizeOcrResult({ date: "11月18日", entries: [] }, { today: "2026-11-20" });
-  assert.equal(result.date, "2026-11-20");
+test("只写月日时补基准年，照片明写年份则保留", () => {
+  const options = { today: "2032-01-02" };
+  for (const date of ["2月29日", "02-29", "2.29", "2/29"]) {
+    assert.equal(normalizeOcrResult({ date }, options).date, "2032-02-29");
+  }
+  for (const date of ["2028-02-29", "2028年2月29日", "2028/2/29"]) {
+    assert.equal(normalizeOcrResult({ date }, options).date, "2028-02-29");
+  }
+  const serverYear = new Date().getFullYear();
+  assert.equal(normalizeOcrResult({ date: "1月8日" }).date, `${serverYear}-01-08`);
+  assert.equal(normalizeOcrResult({ date: "1月8日" }, { today: "2032-13-05" }).date, `${serverYear}-01-08`);
+});
+
+test("无效、残缺和歧义日期留空，避免自动进位到下个月", () => {
+  for (const date of ["2031-02-29", "2月29日", "4/31", "2032-00-15", "2030-12-00", "13.1", "2月", "2030-01/02", "昨天"]) {
+    assert.equal(normalizeOcrResult({ date }, { today: "2031-02-01" }).date, "", date);
+  }
+});
+
+test("recognizeLedger 提示词和月日归一化使用相同的基准年", async () => {
+  const result = await recognizeLedger({
+    apiKey: "test-key",
+    imageDataUrl: "data:image/jpeg;base64,AAAA",
+    today: "2032-01-02",
+    fetchImpl: async (_url, init) => {
+      const prompt = JSON.parse(String(init.body)).messages[0].content;
+      assert.match(prompt, /2032 年/);
+      assert.doesNotMatch(prompt, /2032-01-02/);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: '{"date":"02-29","entries":[]}' } }] }),
+      };
+    },
+  });
+  assert.equal(result.date, "2032-02-29");
 });
 
 test("arithmeticFromNote 能从备注里抠出算式", () => {

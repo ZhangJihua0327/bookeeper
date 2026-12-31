@@ -60,6 +60,16 @@ body {
   display: none !important;
 }
 
+button:focus-visible,
+summary:focus-visible {
+  outline: 3px solid var(--brand);
+  outline-offset: 2px;
+}
+
+html {
+  scroll-padding-top: 76px;
+}
+
 /* ---------------------------------------------------------------- 通用控件 */
 
 .btn {
@@ -335,7 +345,7 @@ textarea {
 
 .tab.is-active {
   background: #fff;
-  color: var(--ink);
+  color: var(--brand-strong);
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
 }
 
@@ -377,6 +387,18 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.stack > * {
+  min-width: 0;
+}
+
+.settings-nav {
+  align-self: flex-start;
+}
+
+.settings-nav button {
+  min-height: 36px;
 }
 
 .card {
@@ -515,7 +537,7 @@ textarea {
 .kpi-range {
   font-weight: 500;
   font-size: 11.5px;
-  color: #94a3b8;
+  color: var(--muted);
   letter-spacing: 0;
 }
 
@@ -609,6 +631,8 @@ body.health-bad {
 
 .chart-bars {
   display: flex;
+  overflow-x: auto;
+  scrollbar-width: thin;
   align-items: flex-end;
   gap: 4px;
   height: 150px;
@@ -620,7 +644,9 @@ body.health-bad {
 .chart-col {
   position: relative;
   flex: 1;
-  min-width: 0;
+  min-width: max-content;
+  flex-basis: 60px;
+  flex-shrink: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -642,23 +668,23 @@ body.health-bad {
 }
 
 .chart-value {
-  position: absolute;
-  top: -14px;
+  flex: none;
+  margin-top: -16px;
+  margin-bottom: auto;
   font-size: 10.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  opacity: 0;
-  transition: opacity 0.15s ease;
+  line-height: 14px;
 }
 
 .chart-col:hover .chart-value {
-  opacity: 1;
+  color: var(--brand-strong);
 }
 
 .chart-x {
   font-size: 10.5px;
-  color: #94a3b8;
+  color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -974,8 +1000,43 @@ table.table {
 
 .day-nav {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.day-jump {
+  width: 145px;
+  padding: 6px 9px;
+  color: var(--brand-strong);
+  border-color: var(--brand-line);
+  background: var(--brand-soft);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.mob-remark,
+.table .wrap.detail-remark {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mob-remark {
+  grid-column: 1 / -1;
+  color: var(--ink-2);
+  border-top: 1px solid var(--line);
+  padding-top: 6px;
+  margin-top: 3px;
+  font-size: 13px;
+}
+
+.filter-status {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-radius: var(--radius-sm);
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  font-size: 13px;
 }
 
 .day-count {
@@ -1262,8 +1323,58 @@ table.table {
   background: var(--danger-soft);
 }
 
+.ocr-review {
+  padding: 14px;
+  margin-bottom: 16px;
+  border: 1px solid var(--brand-line);
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  font-size: 13px;
+}
+
+.ocr-review summary {
+  cursor: pointer;
+  color: var(--brand-strong);
+  padding: 5px 0;
+}
+
+.ocr-review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.ocr-review-body {
+  max-height: 56vh;
+  overflow: auto;
+  padding: 10px;
+  background: var(--panel);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.ocr-warning {
+  color: var(--warn);
+  margin: 6px 0;
+}
+
+.table tr.ocr-source > td {
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+  background: var(--warn-soft);
+}
+
 .entry-foot {
   display: flex;
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  background: var(--panel);
+  padding-bottom: calc(10px + env(safe-area-inset-bottom));
   align-items: center;
   gap: 10px;
   margin-top: 14px;
@@ -1721,6 +1832,9 @@ table.table {
 .dialog-card {
   width: 100%;
   max-width: 400px;
+  max-height: calc(100dvh - 40px);
+  overflow: auto;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -1823,21 +1937,20 @@ table.table {
     padding: 14px 12px 52px;
   }
   .topbar {
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 10px 12px;
+    gap: 8px;
+    padding: 7px 12px;
   }
   .brand-name,
   .today {
     display: none;
   }
   .tabs {
-    order: 3;
-    width: 100%;
+    flex: 1;
   }
   .tab {
     flex: 1;
-    padding: 8px 4px;
+    padding: 10px 4px;
+    white-space: nowrap;
   }
   .topbar-actions {
     margin-left: auto;
@@ -1845,21 +1958,52 @@ table.table {
   .card {
     padding: 14px;
   }
-  /* 手机上先看数字，再看筛选 */
-  #view-board .stack > #kpi-grid {
-    order: -1;
+  .settings-nav {
+    width: 100%;
+  }
+  .settings-nav button {
+    flex: 1 0 auto;
+    padding: 6px;
   }
   .kpi-group {
-    padding: 12px 14px 10px;
+    padding: 10px 12px;
+  }
+  .kpi-group.is-accent {
+    grid-column: 1 / -1;
+  }
+  .kpi-group-head {
+    color: var(--ink-2);
+    flex-wrap: wrap;
   }
   .kpi-row {
-    padding: 5px 0;
+    padding: 4px 0;
+    gap: 2px 5px;
+    flex-wrap: wrap;
   }
   .kpi-grid {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
   .kpi-row > b {
+    margin-left: auto;
+    font-size: 15px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .is-accent .kpi-row > b {
     font-size: 20px;
+  }
+  .stack { gap: 12px; }
+  .dialog-card { padding: 16px; }
+  .dialog-date b { font-size: 18px; }
+  .dialog-actions .btn { padding: 10px 4px; }
+  .mob-title b { overflow-wrap: anywhere; }
+  .mob-actions .btn, .day-nav .btn { min-height: 36px; }
+  .ocr-review-actions > * { flex: 1 1 100%; }
+  .table.stack-mobile tbody tr.ocr-source td {
+    display: block;
+    padding: 7px;
+    border-radius: 6px;
   }
   .entry-tools {
     width: 100%;
@@ -2014,6 +2158,15 @@ table.table {
   .day-nav {
     width: 100%;
     justify-content: space-between;
+    gap: 6px;
+  }
+  .day-jump {
+    width: 100%;
+    min-height: 38px;
+  }
+  .day-nav .btn {
+    flex: 1 0 auto;
+    padding: 6px;
   }
   .table tbody td,
   .table thead th {
@@ -2027,9 +2180,14 @@ table.table {
     grid-template-columns: minmax(0, 1fr);
   }
   .chart-bars {
-    height: 120px;
+    height: 140px;
   }
-  .chart-value {
-    display: none;
-  }
+}
+
+@media (max-height: 520px) {
+  .entry-foot { position: static; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .view, .dialog, .dialog-card, .kpi-skeleton { animation: none; }
 }

@@ -22,7 +22,7 @@
           <span>访问密码</span>
           <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入访问密码" required />
         </label>
-        <p class="login-error" id="login-error"></p>
+        <p class="login-error" id="login-error" role="alert"></p>
         <button class="btn btn-primary btn-block" type="submit">进入</button>
       </form>
     </div>
@@ -33,7 +33,7 @@
           <span class="logo">B</span>
           <span class="brand-name">Bookeeper</span>
         </div>
-        <nav class="tabs" id="tabs">
+        <nav class="tabs" id="tabs" aria-label="主导航">
           <button class="tab is-active" data-tab="board">看板</button>
           <button class="tab" data-tab="entry">录入</button>
           <button class="tab" data-tab="config">配置</button>
@@ -51,7 +51,7 @@
       </main>
     </div>
 
-    <div class="dialog hidden" id="save-dialog" role="dialog" aria-modal="true" aria-labelledby="save-dialog-title">
+    <div class="dialog hidden" id="save-dialog" role="dialog" aria-modal="true" aria-labelledby="save-dialog-title" aria-describedby="save-dialog-date save-dialog-summary">
       <div class="dialog-card">
         <h2 class="dialog-title" id="save-dialog-title">确认日期和这批记录</h2>
         <div class="dialog-date">

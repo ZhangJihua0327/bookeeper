@@ -22,7 +22,8 @@ export interface RecordFilters {
   customer?: string;
   model?: string;
   q?: string;
-  limit?: number;
+  /** 仅看板和 CSV 在未指定条数时传 null，读取筛选范围内的全部记录。 */
+  limit?: number | null;
 }
 
 export interface DecoratedRecord extends LedgerRecord {
