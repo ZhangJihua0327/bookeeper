@@ -15,7 +15,7 @@ interface Device {
 const roles: Record<Role, string> = { admin: "管理员", editor: "记账员", viewer: "只读" };
 const permissions: Record<Role, string> = {
   admin: "管理全部记录、计价配置和成员。",
-  editor: "查看看板、导出、录入和编辑记录，可识别照片。",
+  editor: "查看看板、导出、录入和编辑记录。",
   viewer: "可查账和试算，不能导出或改账。",
 };
 

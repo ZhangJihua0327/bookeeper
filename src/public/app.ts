@@ -4,7 +4,7 @@ import { mountAccounts } from "./accounts.js";
 import { mountPricing } from "./pricing.js";
 import type {
   DashboardData, DecoratedRecord, DictKind, DictOption, GroupBy, GroupTotals, MetaData,
-  OcrResult, RecordFilters, RecordsData, Scope, ScopeDefinition, SessionData,
+  RecordFilters, RecordsData, Scope, ScopeDefinition, SessionData,
 } from "../shared/types.js";
 
 const TABS = ["board", "entry", "config"] as const;
@@ -31,10 +31,6 @@ interface EntryRow {
   autoError: string;
   autoDetail?: string;
   autoVolume: number | null;
-  confidence: number | null;
-  uncertain: string[];
-  raw: string;
-  fromOcr: boolean;
   /** 保存前检查出来的问题；有值就标红，且整批都不会入库 */
   error: string;
 }
@@ -54,7 +50,6 @@ interface AppState {
     scope: Scope;
     editingId: number | null;
     rows: EntryRow[];
-    photo: { dataUrl: string; status: string; busy: boolean };
   };
 }
 
@@ -73,7 +68,6 @@ const state: AppState = {
     scope: "pump",
     editingId: null,
     rows: [],
-    photo: { dataUrl: "", status: "", busy: false },
   },
 };
 
@@ -507,64 +501,15 @@ let savingRows = false;
 let suspendedDraft: AppState["entry"] | null = null;
 let entryScroll = 0;
 let recentRequest = 0;
-const photoDrafts = new WeakMap<AppState["entry"]["photo"], OcrResult>();
-const photoDates = new WeakMap<AppState["entry"]["photo"], string>();
-
-// 每批草稿只保留原文件的临时地址。只有当前待识别的图片需要压缩后的请求数据。
-interface EntryPhoto {
-  url: string;
-  size: number;
-  rows: string[];
-  zoom: number;
-  x: number;
-  y: number;
-}
-
-interface EntryGallery {
-  items: EntryPhoto[];
-  index: number;
-  collapsed: boolean;
-}
-
-const galleries = new WeakMap<AppState["entry"], EntryGallery>();
-const photoBudget = 64 * 1024 * 1024;
-let photoObserver: ResizeObserver | undefined;
-
-function entryPhotos(entry = state.entry): EntryGallery {
-  let gallery = galleries.get(entry);
-  if (!gallery) {
-    gallery = { items: [], index: 0, collapsed: false };
-    galleries.set(entry, gallery);
-  }
-  return gallery;
-}
-
-function releasePhotos(entry: AppState["entry"], remove: (item: EntryPhoto) => boolean = () => true) {
-  const gallery = entryPhotos(entry);
-  const active = gallery.items[gallery.index];
-  gallery.items = gallery.items.filter((item) => {
-    if (!remove(item)) return true;
-    URL.revokeObjectURL(item.url);
-    return false;
-  });
-  const selected = gallery.items.indexOf(active);
-  gallery.index = selected < 0 ? Math.max(0, gallery.items.length - 1) : selected;
-  if (!gallery.items.length) galleries.delete(entry);
-}
 
 function hasEntryDraft() {
-  return [state.entry, suspendedDraft].some((entry) => entry && (
-    entry.photo.busy || entry.photo.dataUrl || entry.rows.some((row) => !rowIsEmpty(row))
-  ));
+  return [state.entry, suspendedDraft].some((entry) => entry?.rows.some(row => !rowIsEmpty(row)));
 }
 
 function resetEntrySession() {
   window.clearTimeout(amountTimer);
-  photoObserver?.disconnect();
   remarkObserver?.disconnect();
   remarkObserver = undefined;
-  releasePhotos(state.entry);
-  if (suspendedDraft) releasePhotos(suspendedDraft);
   ++amountToken;
   ++recentRequest;
   suspendedDraft = null;
@@ -573,7 +518,6 @@ function resetEntrySession() {
   state.recent = [];
   state.entry = {
     date: "", scope: "pump", editingId: null, rows: [],
-    photo: { dataUrl: "", status: "", busy: false },
   };
   viewEntry.inert = false;
   viewEntry.replaceChildren();
@@ -592,10 +536,6 @@ function makeRow(patch: Partial<EntryRow> = {}): EntryRow {
     auto: null,
     autoError: "",
     autoVolume: null,
-    confidence: null,
-    uncertain: [],
-    raw: "",
-    fromOcr: false,
     error: "",
     ...patch,
   };
@@ -603,7 +543,7 @@ function makeRow(patch: Partial<EntryRow> = {}): EntryRow {
 
 function rowIsEmpty(row: EntryRow) {
   return !row.id && !row.customer_name.trim() && !row.truck_model.trim() && !String(row.volume).trim()
-    && !row.remark.trim() && !String(row.amount_override).trim() && !row.fromOcr;
+    && !row.remark.trim() && !String(row.amount_override).trim();
 }
 
 function renderEntry(restoreScroll?: number) {
@@ -614,8 +554,6 @@ function renderEntry(restoreScroll?: number) {
 
   const editing = state.entry.editingId;
   const scope = scopeDef(state.entry.scope);
-  const gallery = entryPhotos();
-  photoObserver?.disconnect();
 
   requiredElement("#view-entry").innerHTML = `
     <div class="stack">
@@ -639,22 +577,18 @@ function renderEntry(restoreScroll?: number) {
               <input type="date" id="entry-date" required value="${esc(state.entry.date)}" />
             </label>
           </div>
-          ${editing ? '<span class="hint">保存或取消后，将恢复原来的草稿。</span>' : photoStripHtml(meta.ocr)}
+          ${editing ? '<span class="hint">保存或取消后，将恢复原来的草稿。</span>' : ""}
         </div>
 
-        <div class="entry-workspace${gallery.items.length ? " with-photos" : ""}">
-          ${gallery.items.length ? '<aside id="entry-photos" aria-label="台账原图"></aside>' : ""}
-          <div class="entry-fields">
-            ${editing ? "" : `<div id="entry-photo-review">${photoReviewHtml()}</div>`}
-            <div id="rows-wrap"></div>
-            <div class="entry-foot">
-              ${editing ? '<button class="btn btn-sm" type="button" id="cancel-edit">取消编辑</button>'
-                : '<button class="btn btn-sm" type="button" id="add-row">＋ 添加一行</button>'}
-              <span class="spacer"></span>
-              <span class="totals" id="entry-totals"></span>
-              ${editing ? "" : '<button class="btn btn-sm btn-ghost" type="button" id="clear-rows">清空</button>'}
-              <button class="btn btn-primary" type="button" id="save-rows">${editing ? "保存修改" : "保存"}</button>
-            </div>
+        <div class="entry-fields">
+          <div id="rows-wrap"></div>
+          <div class="entry-foot">
+            ${editing ? '<button class="btn btn-sm" type="button" id="cancel-edit">取消编辑</button>'
+              : '<button class="btn btn-sm" type="button" id="add-row">＋ 添加一行</button>'}
+            <span class="spacer"></span>
+            <span class="totals" id="entry-totals"></span>
+            ${editing ? "" : '<button class="btn btn-sm btn-ghost" type="button" id="clear-rows">清空</button>'}
+            <button class="btn btn-primary" type="button" id="save-rows">${editing ? "保存修改" : "保存"}</button>
           </div>
         </div>
       </div>
@@ -672,7 +606,6 @@ function renderEntry(restoreScroll?: number) {
     </div>
   `;
 
-  renderEntryPhotos();
   renderRows();
   if (!savingRows) scheduleAmounts(0);
   if (!editing) {
@@ -683,177 +616,11 @@ function renderEntry(restoreScroll?: number) {
   }
 }
 
-function photoStripHtml(ocr: MetaData["ocr"]) {
-  if (!ocr.enabled) return '<span class="hint">照片识别暂不可用</span>';
-  const photo = state.entry.photo;
-  const pending = photo.dataUrl || photo.busy;
-  const count = entryPhotos().items.length;
-  const result = photoDrafts.has(photo);
-  return `
-    <div class="photo-strip${pending ? " has-image" : ""}" id="photo-strip" aria-busy="${photo.busy}">
-      <input type="file" id="photo-file" accept="image/*" hidden />
-      <input type="file" id="photo-camera" accept="image/*" capture="environment" hidden />
-      <span class="photo-status" id="photo-status" role="status">${esc(photo.status)}</span>
-      ${!pending ? `
-        <span class="hint">${count ? "继续追加" : "可粘贴或拖入照片"}</span>
-        <button class="btn btn-sm" type="button" data-photo-action="camera">拍照</button>
-        <button class="btn btn-sm" type="button" data-photo-action="pick">选择照片</button>` : `
-        ${result || photo.busy ? "" : `<button class="btn btn-sm btn-primary" type="button" data-photo-action="run">${count > 1 ? `识别图 ${count}` : "开始识别"}</button>`}
-        <button class="btn btn-sm btn-ghost" type="button" data-photo-action="clear">${photo.busy ? "取消处理" : count > 1 ? `移除图 ${count}` : "移除照片"}</button>`}
-    </div>`;
-}
-
-function photoReviewHtml() {
-  const photo = state.entry.photo;
-  const result = photoDrafts.get(photo);
-  if (!result) return "";
-  const date = result.date || "";
-  const dated = dateIsValid(date);
-  const selected = photoDates.get(photo) ?? (dated ? date : "");
-  const n = entryPhotos().items.length;
-  return `
-    <section class="ocr-review">
-      <details>
-        <summary>图 ${n} · 待加入 ${result.entries.length} 条</summary>
-        <div class="ocr-review-body">
-          ${result.entries.map((item, i) => `<p>${i + 1}. ${esc(scopeDef(item.table).label)} · ${esc(item.customer || "客户待核对")} ${esc(item.truck_model)}
-            · ${Number(item.volume) > 0 ? `${fmt(item.volume, 3)} 方` : "方量待核对"} ${esc(item.note)}</p>`).join("")}
-        </div>
-      </details>
-      ${!dated ? '<p class="ocr-warning">未识别到日期，请对照原图选择。</p>' : ""}
-      <div class="ocr-review-actions">
-        <label class="field"><span>照片日期</span><input type="date" id="photo-date" value="${esc(selected)}" required /></label>
-        <button type="button" class="btn btn-primary" data-photo-action="append">确认日期并加入草稿</button>
-      </div>
-    </section>`;
-}
-
-function positionEntryPhoto() {
-  const stage = $("#entry-photos .photo-stage");
-  const image = $<HTMLImageElement>("#entry-photos .photo-thumb");
-  const gallery = entryPhotos();
-  const item = gallery.items[gallery.index];
-  if (!stage || !image?.naturalWidth || !stage.clientWidth || !stage.clientHeight || !item) return;
-  stage.classList.toggle("is-zoomed", item.zoom > 1);
-  const ratio = item.zoom * Math.min(stage.clientWidth / image.naturalWidth, stage.clientHeight / image.naturalHeight);
-  image.style.width = `${Math.floor(image.naturalWidth * ratio)}px`;
-  image.style.height = `${Math.floor(image.naturalHeight * ratio)}px`;
-  stage.scrollLeft = item.x * stage.scrollWidth - stage.clientWidth / 2;
-  stage.scrollTop = item.y * stage.scrollHeight - stage.clientHeight / 2;
-}
-
-function renderEntryPhotos() {
-  const panel = $("#entry-photos");
-  const gallery = entryPhotos();
-  const { items, index, collapsed } = gallery;
-  const item = items[index];
-  photoObserver?.disconnect();
-  if (!panel || !item) return;
-  panel.classList.toggle("is-collapsed", collapsed);
-  panel.innerHTML = `
-    <div class="photo-toolbar">
-      <div class="photo-counter">
-        ${items.length > 1 ? '<button type="button" data-gallery="prev" aria-label="上一张">‹</button>' : ""}
-        <span aria-live="polite">图 ${index + 1}${items.length > 1 ? ` / ${items.length}` : ""}</span>
-        ${items.length > 1 ? '<button type="button" data-gallery="next" aria-label="下一张">›</button>' : ""}
-      </div>
-      <div class="photo-zoom" ${collapsed ? "hidden" : ""}>
-        <button type="button" data-gallery="zoom-out" aria-label="缩小">−</button>
-        <button type="button" data-gallery="fit" title="适应窗口" aria-label="适应窗口">${Math.round(item.zoom * 100)}%</button>
-        <button type="button" data-gallery="zoom-in" aria-label="放大">＋</button>
-      </div>
-      <button type="button" data-gallery="toggle" aria-expanded="${!collapsed}">${collapsed ? "展开原图" : "收起"}</button>
-    </div>
-    ${collapsed ? "" : `<div class="photo-stage" tabindex="0" aria-label="台账原图，放大后可拖动">
-      <img class="photo-thumb" src="${esc(item.url)}" draggable="false" alt="第 ${index + 1} 张台账原图" />
-    </div>`}`;
-
-  $$("#rows-wrap [data-source-photo]").forEach((button) => {
-    button.setAttribute("aria-pressed", String(Number(button.dataset.sourcePhoto) === index && !collapsed));
-  });
-  if (collapsed) return;
-  const stage = requiredElement(".photo-stage", panel);
-  const image = requiredElement<HTMLImageElement>(".photo-thumb", panel);
-  const showImage = () => {
-    if (!image.isConnected) return;
-    if (image.naturalWidth) return positionEntryPhoto();
-    stage.innerHTML = `<div class="photo-unavailable" role="alert">
-      <p>原图暂时无法显示，请对照原文件核对明细。</p>
-      <button type="button" data-gallery="retry">重新加载</button>
-    </div>`;
-  };
-  if (image.complete) showImage();
-  else {
-    image.addEventListener("load", showImage, { once: true });
-    image.addEventListener("error", showImage, { once: true });
-  }
-  if (typeof ResizeObserver !== "undefined") {
-    photoObserver ??= new ResizeObserver(positionEntryPhoto);
-    photoObserver.observe(stage);
-  }
-  stage.addEventListener("scroll", () => {
-    if (!stage.isConnected || !stage.clientWidth || !stage.clientHeight) return;
-    item.x = (stage.scrollLeft + stage.clientWidth / 2) / stage.scrollWidth;
-    item.y = (stage.scrollTop + stage.clientHeight / 2) / stage.scrollHeight;
-  });
-  stage.addEventListener("dblclick", () => changeEntryPhoto(item.zoom === 1 ? "zoom-in" : "fit"));
-  stage.addEventListener("pointerdown", (event) => {
-    if (event.pointerType !== "mouse" || event.button !== 0 || item.zoom === 1) return;
-    const left = stage.scrollLeft;
-    const top = stage.scrollTop;
-    stage.setPointerCapture(event.pointerId);
-    stage.onpointermove = (move) => {
-      stage.scrollLeft = left + event.clientX - move.clientX;
-      stage.scrollTop = top + event.clientY - move.clientY;
-    };
-    stage.onlostpointercapture = () => { stage.onpointermove = null; };
-  });
-}
-
-function changeEntryPhoto(action: string) {
-  if (action === "retry") return renderEntryPhotos();
-  const gallery = entryPhotos();
-  const item = gallery.items[gallery.index];
-  if (!item) return;
-  if (action === "prev" || action === "next") {
-    const n = gallery.items.length;
-    gallery.index = (gallery.index + (action === "next" ? 1 : -1) + n) % n;
-    gallery.collapsed = false;
-  } else if (action === "toggle") {
-    gallery.collapsed = !gallery.collapsed;
-  } else {
-    const factor = action === "zoom-in" ? 1.6 : 1 / 1.6;
-    item.zoom = action === "fit" ? 1 : Math.min(8, Math.max(1, item.zoom * factor));
-    if (item.zoom === 1) item.x = item.y = 0.5;
-    requiredElement('[data-gallery="fit"]').textContent = `${Math.round(item.zoom * 100)}%`;
-    positionEntryPhoto();
-    return;
-  }
-  renderEntryPhotos();
-  $(`#entry-photos [data-gallery="${action}"]`)?.focus({ preventScroll: true });
-}
-
-function showSourcePhoto(index: number) {
-  const gallery = entryPhotos();
-  if (!gallery.items[index] || (gallery.index === index && !gallery.collapsed)) return;
-  gallery.index = index;
-  gallery.collapsed = false;
-  renderEntryPhotos();
-}
-
 function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
   // HTML 会吞掉 textarea 起始的第一个换行，预留一个以保留原文中的空行。
   const remark = esc("\n" + row.remark);
-  const gallery = entryPhotos();
-  const origin = row.fromOcr ? gallery.items.findIndex((item) => item.rows.includes(row.uid)) : -1;
   const scope = scopeDef(row.scope);
   const modelRequired = scope.fields.find((field) => field.key === "truck_model")?.required;
-  const flag =
-    row.uncertain.length || (row.confidence !== null && row.confidence < 0.9)
-      ? `<span class="row-flag" title="识别待核对${
-          row.uncertain?.length ? `；不确定：${esc(row.uncertain.join("、"))}` : ""
-        }${row.raw ? `\n原文：${esc(row.raw)}` : ""}">?</span>`
-      : "";
 
   return `
     <tr data-row="${row.uid}" class="${row.id ? "is-editing" : ""}${row.error ? " is-invalid" : ""}">
@@ -867,10 +634,10 @@ function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
             .join("")}
         </select>
       </td>
-      <td class="cell-customer" data-label="客户">
+      <td data-label="客户">
         <input type="text" data-dict="customer" data-uid="${row.uid}" data-field="customer_name" value="${esc(
           row.customer_name,
-        )}" placeholder="客户名称" />${flag}
+        )}" placeholder="客户名称" />
       </td>
       <td data-label="车型">
         <input type="text" data-dict="truck_model" data-uid="${row.uid}" data-field="truck_model" value="${esc(
@@ -899,14 +666,6 @@ function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
       </td>
     </tr>
     ${
-      row.fromOcr && (origin >= 0 || row.raw || flag)
-        ? `<tr class="ocr-source"><td colspan="7">
-             ${origin >= 0 ? `<button type="button" data-source-photo="${origin}" aria-label="对照第 ${origin + 1} 张原图" aria-pressed="${gallery.index === origin && !gallery.collapsed}">图 ${origin + 1}</button>` : ""}
-             ${flag ? `<strong class="ocr-warning">请核对${row.uncertain.length ? " · " + esc(row.uncertain.join("、")) : "识别内容"}</strong> ` : ""}
-             ${esc(row.raw)}
-           </td></tr>` : ""
-    }
-    ${
       row.error
         ? `<tr class="row-error" data-error-for="${row.uid}"><td colspan="7"><b>第 ${index + 1} 行</b> ${esc(
             row.error,
@@ -928,7 +687,7 @@ function fitRowRemarks(wrap: HTMLElement) {
   const inputs = wrap.querySelectorAll<HTMLTextAreaElement>(".entry-remark");
   const fit = () => inputs.forEach(fitRemark);
   fit();
-  // 切换原图分栏也会影响自动折行；只监听宽度变化，避免改高度时反复触发。
+  // 容器宽度变化会影响自动折行。只监听宽度变化，避免改高度时反复触发。
   if (typeof ResizeObserver === "undefined") return;
   let width = wrap.clientWidth;
   remarkObserver = new ResizeObserver(() => {
@@ -1050,7 +809,7 @@ function confirmSave(summary: { date: string; count: number; volume: number; amo
   dialog.querySelector(".dialog-date")?.classList.toggle("is-off", !isToday);
   requiredElement("#save-dialog-summary").textContent = summary.editing
     ? `修改 #${state.entry.editingId} · ${state.entry.rows[0].customer_name} · ${fmt(summary.volume, 3)} 方 · ${fmt(summary.amount, 4)} 元`
-    : `${summary.count} 条 · ${fmt(summary.volume, 3)} 方 · ${fmt(summary.amount, 4)} 元${state.entry.photo.dataUrl ? "（未加入草稿的照片不在本批）" : ""}`;
+    : `${summary.count} 条 · ${fmt(summary.volume, 3)} 方 · ${fmt(summary.amount, 4)} 元`;
 
   const ok = requiredElement<HTMLButtonElement>("#save-dialog-ok");
   const cancel = requiredElement<HTMLButtonElement>("#save-dialog-cancel");
@@ -1240,7 +999,6 @@ async function saveRows() {
   const meta = state.meta;
   if (!meta || savingRows || state.tab !== "entry") return;
   const entry = state.entry;
-  if (entry.photo.busy) return toast("照片处理中，请稍候或先移除照片", true);
   if (!dateIsValid(entry.date)) {
     $("#entry-date")?.focus();
     return toast("请选择有效的录入日期", true);
@@ -1257,14 +1015,7 @@ async function saveRows() {
   if (editingId ? rows.length !== 1 || rows[0].id !== editingId : rows.some((row) => row.id)) {
     return toast("编辑记录与新增草稿不能一起保存，请检查", true);
   }
-  if (!rows.length) {
-    if (photoDrafts.has(entry.photo)) {
-      $("#photo-date")?.focus();
-      return toast("请先确认照片日期并加入草稿", true);
-    }
-    toast("先填一行再保存", true);
-    return;
-  }
+  if (!rows.length) return toast("先填一行再保存", true);
 
   const button = $<HTMLButtonElement>("#save-rows");
   const label = button?.textContent || "保存";
@@ -1330,10 +1081,7 @@ async function saveRows() {
     if (editingId) {
       finishEditing();
     } else {
-      // 跨日时，待确认的下一张照片不在本次保存范围内。
-      releasePhotos(entry, (item) => item.rows.length > 0);
       entry.rows = [makeRow()];
-      if (!entry.photo.dataUrl) entry.photo.status = "";
       renderEntry();
     }
     toast(
@@ -1367,7 +1115,7 @@ async function saveRows() {
 function loadRecordIntoEntry(record: DecoratedRecord) {
   const meta = state.meta;
   if (!meta) return;
-  if (savingRows || state.entry.photo.busy) return toast("请等保存或照片处理完成", true);
+  if (savingRows) return toast("正在保存，请稍候", true);
   if (state.entry.editingId) {
     switchTab("entry");
     return toast("请先保存或取消正在编辑的记录", true);
@@ -1379,7 +1127,6 @@ function loadRecordIntoEntry(record: DecoratedRecord) {
     scope: record.scope,
     date: record.entry_date || "",
     editingId: record.id,
-    photo: { dataUrl: "", status: "", busy: false },
     rows: [makeRow({
       id: record.id,
       scope: record.scope,
@@ -1669,214 +1416,12 @@ window.addEventListener("scroll", (event) => {
   closeSuggest();
 }, true);
 
-/* ---------------------------------------------------------------- 拍照识别 */
-
-async function loadPhotoFile(file: File) {
-  if (savingRows || state.entry.editingId || state.entry.photo.busy || state.tab !== "entry") return;
-  if (!state.meta?.ocr.enabled) return toast("照片识别暂未配置", true);
-  if (!String(file?.type || "").startsWith("image/")) {
-    toast("请上传图片文件", true);
-    return;
-  }
-
-  const previous = state.entry.photo;
-  const retained = entryPhotos().items.reduce((size, item) => size + (item.rows.length ? item.size : 0), 0);
-  if (file.size > photoBudget) return toast("这张照片超过 64 MB，请先缩小文件", true);
-  if (retained + file.size > photoBudget) return toast("本批照片超过 64 MB，请先保存已核对的草稿再继续", true);
-  if (previous.dataUrl && !window.confirm("替换当前尚未加入草稿的照片？已填的草稿会保留。")) return;
-
-  const photo = { dataUrl: "", status: "正在处理图片…", busy: true };
-  state.entry.photo = photo;
-  renderEntry();
-  try {
-    const dataUrl = await compressImage(file);
-    if (state.entry.photo !== photo) return;
-    const url = URL.createObjectURL(file);
-    releasePhotos(state.entry, (item) => !item.rows.length);
-    const gallery = entryPhotos();
-    gallery.items.push({ url, size: file.size, rows: [], zoom: 1, x: 0.5, y: 0.5 });
-    gallery.index = gallery.items.length - 1;
-    gallery.collapsed = false;
-    photo.dataUrl = dataUrl;
-    photo.busy = false;
-    photo.status = "点识别后发送照片";
-  } catch (error) {
-    if (state.entry.photo !== photo) return;
-    state.entry.photo = previous;
-    toast(errorMessage(error) || "图片处理失败", true);
-  }
-  if (state.tab === "entry") renderEntry();
-}
-
-async function compressImage(file: File, maxSide = 2600, quality = 0.88) {
-  const dataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("读取图片失败"));
-    reader.readAsDataURL(file);
-  });
-
-  const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const element = new window.Image();
-    element.onload = () => resolve(element);
-    element.onerror = () => reject(new Error("无法解析这张图片"));
-    element.src = dataUrl;
-  });
-
-  const scale = Math.min(1, maxSide / Math.max(image.width, image.height));
-  if (scale === 1 && dataUrl.length < 1_500_000) return dataUrl;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(1, Math.round(image.width * scale));
-  canvas.height = Math.max(1, Math.round(image.height * scale));
-  const context = canvas.getContext("2d");
-  if (!context) throw new Error("无法压缩这张图片");
-  context.drawImage(image, 0, 0, canvas.width, canvas.height);
-  return canvas.toDataURL("image/jpeg", quality);
-}
-
-/** 粘贴（Ctrl+V）和拖拽都走这里 */
-function imageFromClipboard(data: DataTransfer | null) {
-  if (!data) return null;
-  for (const item of data.items || []) {
-    if (item.kind === "file" && String(item.type).startsWith("image/")) {
-      return item.getAsFile?.() || null;
-    }
-  }
-  return null;
-}
-
-document.addEventListener("paste", async (event) => {
-  if (!state.meta || state.tab !== "entry") return;
-  const file = imageFromClipboard(event.clipboardData);
-  if (!file) return;
-  event.preventDefault();
-  await loadPhotoFile(file);
-});
-
-function renderPhotoControls() {
-  if (!state.meta || state.tab !== "entry" || state.entry.editingId) return;
-  const strip = $("#photo-strip");
-  const review = $("#entry-photo-review");
-  if (strip) strip.outerHTML = photoStripHtml(state.meta.ocr);
-  if (review) review.innerHTML = photoReviewHtml();
-}
-
-async function runOcr() {
-  const photo = state.entry.photo;
-  if (savingRows || !photo.dataUrl || photo.busy || state.entry.editingId || photoDrafts.has(photo)) return;
-  if (!state.meta?.ocr.enabled || state.tab !== "entry") return;
-
-  photo.busy = true;
-  photo.status = "识别中，通常 15–40 秒…";
-  showSourcePhoto(entryPhotos().items.length - 1);
-  renderPhotoControls();
-
-  try {
-    const result = await api<OcrResult>("/api/ocr", {
-      method: "POST", body: { image: photo.dataUrl, date: state.entry.date || state.meta.today },
-    });
-    if (state.entry.photo !== photo) return;
-    if (result.entries?.length) {
-      photoDrafts.set(photo, result);
-      photo.status = "";
-    } else {
-      photo.status = "没有识别到明细，请重试或手工填写";
-    }
-  } catch (error) {
-    if (state.entry.photo !== photo) return;
-    photo.status = errorMessage(error) || "识别失败，请重试";
-  } finally {
-    if (state.entry.photo === photo) {
-      photo.busy = false;
-      renderPhotoControls();
-    }
-  }
-}
-
-function appendPhotoDrafts() {
-  const entry = state.entry;
-  const result = photoDrafts.get(entry.photo);
-  if (savingRows || entry.editingId || !result?.entries?.length || entry.photo.busy) return;
-  const field = requiredElement<HTMLInputElement>("#photo-date");
-  const date = field.value;
-  if (!dateIsValid(date)) {
-    field.focus();
-    return toast("请先对照原图选择本张日期", true);
-  }
-  const kept = entry.rows.filter((row) => !rowIsEmpty(row));
-  if (date !== entry.date && kept.length) {
-    return toast("草稿日期不同，请先保存已有草稿。照片会保留。", true);
-  }
-  if (dateIsValid(result.date || "") && date !== result.date &&
-      !window.confirm(`识别日期为 ${result.date}，确认按 ${date} 加入草稿？`)) return;
-
-  const mapped = result.entries.map((draft) =>
-    makeRow({
-      scope: draft.table,
-      customer_name: draft.customer || "",
-      truck_model: draft.truck_model || "",
-      volume: Number(draft.volume) > 0 ? String(draft.volume) : "",
-      remark: draft.note || "",
-      confidence: draft.confidence ?? null,
-      uncertain: draft.uncertain || [],
-      raw: draft.raw || "",
-      fromOcr: true,
-    }),
-  );
-
-  const gallery = entryPhotos();
-  const pending = gallery.items.find((item) => !item.rows.length);
-  if (pending) {
-    pending.rows = mapped.map((row) => row.uid);
-    gallery.index = gallery.items.indexOf(pending);
-    gallery.collapsed = false;
-  }
-  entry.rows = [...kept, ...mapped];
-  entry.date = date;
-  entry.photo = { dataUrl: "", status: "", busy: false };
-  renderEntry();
-  toast(`已加入 ${mapped.length} 条草稿`);
-  $(`tr[data-row="${mapped[0].uid}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-}
-
 /* ---------------------------------------------------------------- 录入页事件 */
 
 const viewEntry = requiredElement("#view-entry");
 
-viewEntry.addEventListener("focusin", (event) => {
-  const uid = closest(event.target, "tr[data-row]")?.dataset.row;
-  const gallery = entryPhotos();
-  if (savingRows || !uid || gallery.collapsed) return;
-  const index = gallery.items.findIndex((item) => item.rows.includes(uid));
-  if (index >= 0) showSourcePhoto(index);
-});
-
 viewEntry.addEventListener("click", async (event) => {
   if (savingRows) return;
-  const galleryAction = closest(event.target, "[data-gallery]")?.dataset.gallery;
-  if (galleryAction) return changeEntryPhoto(galleryAction);
-  const source = closest(event.target, "[data-source-photo]")?.dataset.sourcePhoto;
-  if (source !== undefined) return showSourcePhoto(Number(source));
-  const photoAction = closest(event.target, "[data-photo-action]")?.dataset.photoAction;
-  if (photoAction && state.entry.editingId) return;
-  if (photoAction === "append") return appendPhotoDrafts();
-  if (photoAction === "camera") return $("#photo-camera")?.click();
-  if (photoAction === "pick") return $("#photo-file")?.click();
-  if (photoAction === "run") return runOcr();
-  if (photoAction === "clear") {
-    if (photoDrafts.has(state.entry.photo) && !window.confirm("放弃这张照片尚未加入草稿的识别结果？")) return;
-    releasePhotos(state.entry, (item) => !item.rows.length);
-    state.entry.photo = { dataUrl: "", status: "", busy: false };
-    return renderEntry();
-  }
-
-  if (closest(event.target, "#photo-strip") && !closest(event.target, "input") && state.meta?.ocr.enabled &&
-      !state.entry.photo.dataUrl && !state.entry.photo.busy) {
-    $("#photo-file")?.click();
-    return;
-  }
-
   const scopeButton = closest(event.target, "#scope-switch button");
   if (scopeButton && !state.entry.editingId) {
     const scope = scopeButton.dataset.scope;
@@ -1898,10 +1443,7 @@ viewEntry.addEventListener("click", async (event) => {
 
   if (closest(event.target, "#clear-rows")) {
     if (state.entry.editingId) return;
-    const hasPhotos = entryPhotos().items.length || state.entry.photo.busy;
-    if (hasEntryDraft() && !window.confirm(hasPhotos ? "清空未保存的草稿和本批照片？" : "清空所有未保存的录入行？")) return;
-    releasePhotos(state.entry);
-    state.entry.photo = { dataUrl: "", status: "", busy: false };
+    if (hasEntryDraft() && !window.confirm("清空所有未保存的录入行？")) return;
     state.entry.rows = [makeRow()];
     renderEntry();
     return;
@@ -1918,14 +1460,6 @@ viewEntry.addEventListener("click", async (event) => {
     if (!rowIsEmpty(removing) && !window.confirm(`移除未保存的草稿「${removing.customer_name || "未填客户"}」？`)) return;
     state.entry.rows = state.entry.rows.filter((row) => row.uid !== remove);
     if (!state.entry.rows.length) state.entry.rows = [makeRow()];
-    const origin = entryPhotos().items.find((item) => item.rows.includes(remove));
-    if (origin) {
-      origin.rows = origin.rows.filter((uid) => uid !== remove);
-      if (!origin.rows.length) {
-        releasePhotos(state.entry, (item) => item === origin);
-        return renderEntry();
-      }
-    }
     renderRows();
     scheduleAmounts(0);
     return;
@@ -1972,11 +1506,6 @@ viewEntry.addEventListener("input", (event) => {
 
 viewEntry.addEventListener("change", (event) => {
   if (savingRows) return;
-  const photoDate = closest<HTMLInputElement>(event.target, "#photo-date");
-  if (photoDate) {
-    photoDates.set(state.entry.photo, photoDate.value);
-    return;
-  }
   const dateInput = closest<HTMLInputElement>(event.target, "#entry-date");
   if (dateInput) {
     state.entry.date = dateInput.value;
@@ -1989,14 +1518,6 @@ viewEntry.addEventListener("change", (event) => {
     return;
   }
 
-  const fileInput = closest<HTMLInputElement>(event.target, "#photo-file, #photo-camera");
-  if (fileInput) {
-    const file = fileInput.files?.[0];
-    if (file) void loadPhotoFile(file);
-    fileInput.value = "";
-    return;
-  }
-
   const input = closest<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(event.target, "[data-uid]");
   if (!input) return;
   const row = findRow(input.dataset.uid);
@@ -2006,25 +1527,6 @@ viewEntry.addEventListener("change", (event) => {
   clearRowError(row);
   if (input.dataset.field === "scope") renderRows();
   scheduleAmounts(0);
-});
-
-viewEntry.addEventListener("dragover", (event) => {
-  if (!state.meta) return;
-  event.preventDefault();
-  $("#photo-strip")?.classList.add("is-over");
-});
-
-viewEntry.addEventListener("dragleave", (event) => {
-  if (closest(event.target, "#photo-strip")) $("#photo-strip")?.classList.remove("is-over");
-});
-
-viewEntry.addEventListener("drop", async (event) => {
-  if (!state.meta) return;
-  const file = event.dataTransfer?.files?.[0];
-  if (!file) return;
-  event.preventDefault();
-  $("#photo-strip")?.classList.remove("is-over");
-  await loadPhotoFile(file);
 });
 
 /* ---------------------------------------------------------------- 看板 */

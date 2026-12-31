@@ -3,9 +3,9 @@ import http from "node:http";
 import test, { after, before } from "node:test";
 
 import type {
-  DashboardData, DecoratedRecord, DictOption, EvaluationData, MetaData, OcrResult, RecordsData, SessionData,
+  DashboardData, DecoratedRecord, DictOption, EvaluationData, MetaData, RecordsData, SessionData,
 } from "../src/shared/types.js";
-import { createApp, todayInZone } from "../src/server/app.js";
+import { createApp } from "../src/server/app.js";
 import { MemoryStore } from "../src/server/memory-store.js";
 import { migrateAndSeed } from "../src/server/seed.js";
 
@@ -14,7 +14,6 @@ const config = {
   sessionSecret: "test-secret-key",
   sessionTtlMs: 60 * 60 * 1000,
   timeZone: "Asia/Shanghai",
-  dashscope: { apiKey: "", model: "qwen3-vl-plus", timeoutMs: 1000 },
 };
 
 const silentLog = { info() {}, warn() {}, error() {} };
@@ -101,6 +100,7 @@ test("meta 返回两张表的列、字典与公式", async () => {
   const data = res.json?.data;
   assert.ok(data);
 
+  assert.equal(Object.hasOwn(data, "ocr"), false);
   assert.deepEqual(data.scopes.map((scope) => scope.key), ["pump", "mixer"]);
   const pumpFields = data.scopes[0].fields.map((field) => field.label);
   assert.deepEqual(pumpFields, ["日期", "车型", "客户名称", "方量", "备注"]);
@@ -259,30 +259,12 @@ test("新增和修改单价均拒绝空值，接受明确的零元", async () =>
   await store.deletePrice(id);
 });
 
-test("图片识别校验基准日期，未传时使用服务端业务日期", async (t) => {
-  const previousKey = config.dashscope.apiKey;
-  config.dashscope.apiKey = "test-only";
-  t.after(() => { config.dashscope.apiKey = previousKey; });
-  const originalFetch = fetch;
-  let calls = 0;
-  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
-    if (url.startsWith(base + "/")) return originalFetch(url, init);
-    calls++;
-    return Response.json({ choices: [{ message: { content: '{"date":"03-09","entries":[]}' } }] });
-  });
-
-  const image = "data:image/jpeg;base64,AAAA";
-  for (const date of ["2031-02-29", "2030-3-9", "", null, ["2030-03-09"]]) {
-    const res = await request("/api/ocr", { method: "POST", body: { image, date } });
-    assert.equal(res.status, 400);
-    assert.match(res.json?.error ?? "", /日期/);
-  }
-  assert.equal(calls, 0);
-  const dated = await request<OcrResult>("/api/ocr", { method: "POST", body: { image, date: "2032-02-29" } });
-  assert.equal(dated.json?.data?.date, "2032-03-09");
-  const undated = await request<OcrResult>("/api/ocr", { method: "POST", body: { image } });
-  assert.equal(undated.json?.data?.date, todayInZone(config.timeZone).slice(0, 4) + "-03-09");
-  assert.equal(calls, 2);
+test("登录后旧图片录入接口返回 404，账单保持不变", async () => {
+  const before = await store.listRecords();
+  const res = await request("/api/ocr", { method: "POST", body: { image: "data:image/jpeg;base64,AAAA" } });
+  assert.equal(res.status, 404);
+  assert.equal(res.json?.code, "not_found");
+  assert.deepEqual(await store.listRecords(), before);
 });
 
 test("改单价后金额实时变化", async () => {

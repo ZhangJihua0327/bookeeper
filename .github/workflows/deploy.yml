@@ -116,6 +116,11 @@ jobs:
             grep -Fq './accounts.js' "$RUNNER_TEMP/app.js" || return 1
             grep -Fq 'mountAccounts' "$RUNNER_TEMP/accounts.js" || return 1
             grep -Fq 'id="login-username"' "$RUNNER_TEMP/index.html" || return 1
+            grep -Fq 'id="add-row"' "$RUNNER_TEMP/app.js" || return 1
+            if grep -Eq '/api/ocr|data-photo-action|id="photo-(file|camera)"' "$RUNNER_TEMP/app.js"; then
+              echo "Unexpected legacy image entry controls" >&2
+              return 1
+            fi
             echo "frontend build verified: $build"
           }
           attempt=1

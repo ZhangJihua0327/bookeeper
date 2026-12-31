@@ -147,22 +147,6 @@ export type Formulas = Record<Scope, FormulaSettings>;
 export type FormulaValue = number | string | boolean | null | undefined;
 export type FormulaValues = Record<string, FormulaValue>;
 
-export interface OcrEntry {
-  table: Scope;
-  customer: string;
-  truck_model: string;
-  volume: number;
-  note: string;
-  raw: string;
-  confidence: number | null;
-  uncertain: string[];
-}
-
-export interface OcrResult {
-  date: string;
-  entries: OcrEntry[];
-}
-
 export type Role = "admin" | "editor" | "viewer";
 
 export interface AccountInfo {
@@ -204,7 +188,6 @@ export interface MetaData {
   functions: { name: string; syntax: string; description: string }[];
   today: string;
   lunar: LunarYear | null;
-  ocr: { enabled: boolean; model: string };
 }
 
 export interface EvaluationData {

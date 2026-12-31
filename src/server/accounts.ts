@@ -72,7 +72,7 @@ function canUse(role: Role, method: string, path: string) {
   }
   if (method === "POST" && path === "/api/pricing/quote") return true;
   if (role !== "editor") return false;
-  if (method === "POST") return ["/api/records", "/api/records/batch", "/api/ocr", "/api/dicts"].includes(path);
+  if (method === "POST") return ["/api/records", "/api/records/batch", "/api/dicts"].includes(path);
   return method === "PUT" && /^\/api\/records\/\d+$/.test(path);
 }
 

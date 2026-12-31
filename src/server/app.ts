@@ -23,11 +23,10 @@ export { isValidDateText } from "./pricing.js";
 import { buildPriceIndex } from "./prices.js";
 import { lunarYearInfo } from "./lunar.js";
 import { sortRecords } from "./order.js";
-import { DEFAULT_OCR_MODEL, recognizeLedger } from "./ocr.js";
 import { DICT_KINDS, formatDate, isDictKind, isScope, SCOPE_KEYS, SCOPES, scopeDef, toFormulaValues } from "./scopes.js";
 import type {
   DashboardData, DecoratedRecord, DictPatch, EvaluationData, Formulas, GroupBy, GroupTotals, LedgerRecord,
-  MetaData, OcrResult, RecordFilters, RecordInput,
+  MetaData, RecordFilters, RecordInput,
 } from "../shared/types.js";
 import type { BatchRecordItem, LedgerStore } from "./ledger-store.js";
 import { DEFAULT_FORMULAS } from "./seed.js";
@@ -63,7 +62,6 @@ export class HttpError extends Error {
 
 type AppConfig = Pick<typeof import("./config.js").config, "appPassword" | "sessionSecret" | "sessionTtlMs" | "timeZone"> & {
   publicOrigin?: string;
-  dashscope?: (typeof import("./config.js").config)["dashscope"];
 };
 
 type Logger = Pick<Console, "error">;
@@ -83,7 +81,6 @@ interface ApiOptions {
   method: string;
   store: LedgerStore;
   config: AppConfig;
-  logger: Logger;
   auth: ReturnType<typeof createAuthGateway>;
   enqueueWrite: (task: () => Promise<void>) => Promise<void>;
 }
@@ -112,7 +109,7 @@ export function createApp({ store, accounts, config, logger = console }: AppOpti
 
       const url = new URL(target, "http://localhost");
       const path = decodeURIComponent(url.pathname);
-      await handleApi({ request, response, url, path, method, store, config, logger, auth, enqueueWrite });
+      await handleApi({ request, response, url, path, method, store, config, auth, enqueueWrite });
     } catch (error) {
       if (error instanceof PricingError) {
         json(response, 400, { ok: false, error: error.message, code: "invalid_pricing" });
@@ -134,7 +131,7 @@ export function createApp({ store, accounts, config, logger = console }: AppOpti
   };
 }
 
-async function handleApi({ request, response, url, path, method, store, config, logger, auth, enqueueWrite }: ApiOptions) {
+async function handleApi({ request, response, url, path, method, store, config, auth, enqueueWrite }: ApiOptions) {
   // ---------- 公开接口 ----------
   if (method === "GET" && path === "/api/health") {
     const dbOk = await store.ping().catch(() => false);
@@ -189,7 +186,6 @@ async function handleApi({ request, response, url, path, method, store, config, 
         functions: FORMULA_FUNCTIONS,
         today,
         lunar: lunarYearInfo(today),
-        ocr: { enabled: Boolean(config.dashscope?.apiKey), model: config.dashscope?.model || DEFAULT_OCR_MODEL },
       } satisfies MetaData,
     });
     return;
@@ -222,48 +218,6 @@ async function handleApi({ request, response, url, path, method, store, config, 
       "Cache-Control": "no-store",
     });
     response.end("\uFEFF" + csv);
-    return;
-  }
-
-  if (method === "POST" && path === "/api/ocr") {
-    if (!config.dashscope?.apiKey) {
-      throw new HttpError(503, "服务端没有配置 DASHSCOPE_API_KEY，无法识别图片");
-    }
-
-    const body = await readJson(request, 8 * 1024 * 1024);
-    const date = body.date;
-    if (date !== undefined && (typeof date !== "string" || !isValidDateText(date))) {
-      throw new HttpError(400, "识别基准日期必须是有效的 YYYY-MM-DD 日期");
-    }
-    const image = String(body.image || "");
-    const match = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/i.exec(image);
-    if (!match) throw new HttpError(400, "请上传 JPEG / PNG / WebP 图片");
-
-    const bytes = Buffer.from(match[2], "base64");
-    if (!bytes.length) throw new HttpError(400, "图片内容为空");
-    if (bytes.length > 6 * 1024 * 1024) throw new HttpError(413, "图片过大（上限 6MB），请压缩后重试");
-
-    const dicts = await store.listDicts();
-    let result: OcrResult;
-    try {
-      result = await recognizeLedger({
-        apiKey: config.dashscope.apiKey,
-        model: config.dashscope.model,
-        imageDataUrl: image,
-        dicts: {
-          customers: dicts.filter((item) => item.kind === "customer").map((item) => item.label),
-          truckModels: dicts.filter((item) => item.kind === "truck_model").map((item) => item.label),
-        },
-        today: date ?? todayInZone(config.timeZone),
-        timeoutMs: config.dashscope.timeoutMs,
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      logger.error?.("[ocr] 识别失败", message);
-      throw new HttpError(502, `识别失败：${message}`);
-    }
-
-    json(response, 200, { ok: true, data: { ...result, model: config.dashscope.model } });
     return;
   }
 
