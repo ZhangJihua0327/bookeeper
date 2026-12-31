@@ -273,6 +273,155 @@ textarea {
   color: var(--danger);
 }
 
+.login-error:empty { display: none; }
+.login-hint { color: var(--muted); font-size: 12.5px; text-align: center; margin: 0; }
+.login-card { min-width: 0; }
+.login-card input:not([type="checkbox"]) { min-height: 43px; }
+.login-card .field > label, #account-content .field > label { color: var(--muted); font-size: 12.5px; font-weight: 500; }
+.password-box { position: relative; }
+.password-box input { padding-right: 58px; }
+input[type="password"]::-ms-reveal { display: none; }
+.password-toggle {
+  position: absolute;
+  right: 4px;
+  top: 4px;
+  bottom: 4px;
+  min-width: 46px;
+  background: var(--panel-2);
+  border: 0;
+  border-radius: 7px;
+  color: var(--brand-strong);
+  font: 500 12.5px var(--font);
+  cursor: pointer;
+}
+.password-toggle:hover, .password-toggle[aria-pressed="true"] { background: var(--brand-soft); }
+.remember-login, .account-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  cursor: pointer;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.remember-login { flex-wrap: wrap; }
+.remember-login small { margin-left: auto; font-size: 12px; color: var(--muted); }
+.remember-login input, .account-check input {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin: 0;
+  accent-color: var(--brand);
+}
+
+/* 账户中心 */
+#account-btn { padding-inline: 8px; min-height: 38px; }
+#account-btn .icon { width: 19px; height: 19px; }
+#account-dialog {
+  width: min(516px, calc(100% - 24px));
+  max-width: none;
+  max-height: calc(100vh - 40px);
+  max-height: calc(100dvh - 40px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: var(--shadow-lg);
+  color: var(--ink);
+  overflow: hidden;
+  --account-pad: 22px;
+}
+#account-dialog[open] { display: flex; flex-direction: column; }
+#account-dialog::backdrop { background: rgb(15 23 42 / 45%); }
+body:has(#account-dialog[open]) { overflow: hidden; }
+.account-head, .account-section, .account-list li, .account-identity > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.account-head { padding: 13px var(--account-pad); flex: none; }
+#account-title { font-size: 18px; letter-spacing: -0.3px; margin: 0; }
+#account-title:focus { outline: none; }
+#account-dialog .btn { min-height: 38px; }
+#account-dialog .segmented { flex: none; }
+#account-dialog .segmented button { flex: 1; padding: 8px 5px; min-height: 36px; }
+#account-tabs { margin: 0 var(--account-pad); }
+#account-feedback {
+  flex: none;
+  margin: 12px var(--account-pad) 0;
+  background: var(--brand-soft);
+  color: var(--brand-strong);
+  font-size: 13px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  overflow-wrap: anywhere;
+  max-height: 20vh;
+  overflow: auto;
+}
+#account-feedback.is-error { background: var(--danger-soft); color: var(--danger); }
+#account-content {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px var(--account-pad) var(--account-pad);
+  scroll-padding-block: 12px;
+  overflow-wrap: anywhere;
+}
+#account-content form { display: grid; gap: 13px; }
+#account-content h3 { margin: 0; font-size: 15px; }
+#account-content input:not([type="checkbox"]), #account-content select { min-height: 41px; min-width: 0; }
+#account-content [aria-invalid="true"] { border-color: var(--danger); }
+#account-content button[type="submit"] { min-height: 42px; }
+#account-content form .account-note { margin: -5px 0 0; }
+#account-content .account-section + form { margin-top: 14px; }
+.account-identity { min-width: 0; }
+.account-identity > div { justify-content: flex-start; flex-wrap: wrap; gap: 3px 8px; }
+.account-identity strong { font-size: 15px; }
+.account-identity span.account-muted { display: block; margin-top: 2px; }
+.account-note, .account-muted, #account-content small, .account-list p {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.account-note { margin: 8px 0 15px; }
+.account-section .btn { flex: none; }
+.account-section.account-action-row { margin-top: 14px; flex-wrap: wrap; }
+.account-list { margin: 0; padding: 0; list-style: none; }
+.account-list li { padding: 13px 0; border-top: 1px solid var(--line); }
+.account-list li:last-child { border-bottom: 1px solid var(--line); }
+.account-list li > div { min-width: 0; }
+.account-list li > button { flex: none; }
+.account-cli { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 14px; }
+.account-cli summary { cursor: pointer; color: var(--brand-strong); font-size: 14px; font-weight: 600; }
+.account-cli .account-section { background: var(--brand-soft); border-radius: 10px; padding: 12px; flex-wrap: wrap; }
+.account-cli code { font-size: 13px; overflow-wrap: anywhere; user-select: all; flex: 1 1 210px; }
+.account-cli p:last-child { margin-bottom: 0; }
+.account-list li > span { flex: none; }
+.account-list p { margin: 2px 0 0; }
+.account-list .account-identity + .badge { margin-top: 6px; }
+.account-pair { display: grid; grid-template-columns: 1.4fr 1fr; gap: 10px; }
+.account-verify { border-top: 1px solid var(--line); padding-top: 12px; }
+.member-tabs { display: flex; width: 100%; margin-block: 12px; }
+@media (max-width: 720px) {
+  .login { padding: 14px; }
+  .login-card { padding: 22px; }
+  .login-card input, #account-dialog input, #account-dialog select { font-size: 16px; }
+  #account-btn { width: 40px; min-height: 40px; padding: 0; flex: none; }
+  #account-btn span { display: none; }
+  #account-dialog { --account-pad: 15px; max-height: calc(100dvh - 20px); }
+  #account-dialog .btn { min-height: 40px; }
+  #account-dialog .account-head { padding-block: 8px; }
+  #account-dialog .segmented button { font-size: 12.5px; min-height: 38px; }
+  #account-content { padding-top: 12px; }
+  #account-content .account-action-row .btn { width: 100%; }
+}
+@media (max-width: 350px) {
+  .login-card { padding: 18px; }
+  #account-dialog .segmented button { padding-inline: 1px; }
+  .account-pair { grid-template-columns: minmax(0, 1fr); }
+}
+
 /* ---------------------------------------------------------------- 导航 */
 
 .app {

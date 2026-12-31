@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 
 import { DEFAULT_OCR_MODEL } from "./ocr.js";
 
@@ -15,6 +16,7 @@ export const config = {
   port: int(env.PORT, 3000),
   timeZone: env.TIME_ZONE || "Asia/Shanghai",
   appPassword: env.APP_PASSWORD || "",
+  publicOrigin: env.PUBLIC_ORIGIN ? new URL(env.PUBLIC_ORIGIN).origin : "",
   sessionSecret: env.SESSION_SECRET || "",
   sessionTtlMs: int(env.SESSION_TTL_HOURS, 24 * 7) * 60 * 60 * 1000,
   db: {
@@ -34,12 +36,8 @@ export const config = {
 };
 
 if (!config.sessionSecret) {
-  config.sessionSecret = "bookeeper-" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  config.sessionSecret = randomBytes(32).toString("base64url");
   console.warn("[config] SESSION_SECRET 未设置，已生成临时密钥（重启后会话失效）");
-}
-
-if (!config.appPassword) {
-  console.warn("[config] APP_PASSWORD 未设置：任何人都可以打开页面并写入数据");
 }
 
 function loadDotEnv(path = ".env") {

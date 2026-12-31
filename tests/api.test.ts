@@ -385,6 +385,7 @@ test("静态页面、入口、相对导入的计价模块和样式使用健康�
   assert.match(res.text, /Bookeeper/);
   assert.ok(res.text.includes(`<meta name="app-build" content="${build}"`));
   assert.equal(res.headers.get("cache-control"), "no-store");
+  assert.match(res.headers.get("content-security-policy") ?? "", /frame-ancestors 'self'/);
   const index = await request("/index.html", { auth: false });
   assert.equal(index.status, 200);
   assert.equal(index.text, res.text);
@@ -404,6 +405,11 @@ test("静态页面、入口、相对导入的计价模块和样式使用健康�
   assert.equal(pricing.status, 200);
   assert.match(pricing.headers.get("content-type") ?? "", /javascript/);
   assert.match(pricing.text, /export function mountPricing/);
+  assert.match(script.text, /from ["']\.\/accounts\.js["']/);
+  const accounts = await request(prefix + "/accounts.js", { auth: false });
+  assert.equal(accounts.status, 200);
+  assert.match(accounts.headers.get("content-type") ?? "", /javascript/);
+  assert.match(accounts.text, /export function mountAccounts/);
 
   const sheets = [...res.text.matchAll(/<link rel="stylesheet" href="(\/[^"]+\.css)"/g)].map((m) => m[1]);
   assert.deepEqual(sheets, ["/styles.css", "/board.css", "/entry.css", "/pricing.css"].map(path => prefix + path));

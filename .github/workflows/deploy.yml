@@ -12,7 +12,41 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    services:
+      mysql:
+        image: mysql:8.0.35
+        env:
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+          MYSQL_DATABASE: bookeeper_ci
+          MYSQL_USER: ci_only
+          MYSQL_PASSWORD: test-only
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Test including CLI and disposable MySQL
+        env:
+          BOOKEEPER_MYSQL_TEST_PORT: ${{ job.services.mysql.ports[3306] }}
+        run: |
+          test -n "$BOOKEEPER_MYSQL_TEST_PORT"
+          npm test
+
   deploy:
+    needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: Resolve SSH port
@@ -73,12 +107,15 @@ jobs:
             build=$(jq -er '.build | select(test("^[a-f0-9]{16}$"))' "$RUNNER_TEMP/health.json") || return 1
             grep -Fq "src=\"/assets/$build/app.js\"" "$RUNNER_TEMP/index.html" || return 1
             grep -Fq "href=\"/assets/$build/pricing.css\"" "$RUNNER_TEMP/index.html" || return 1
-            for file in app.js pricing.js styles.css board.css entry.css pricing.css; do
+            for file in app.js pricing.js accounts.js styles.css board.css entry.css pricing.css; do
               status=$(probe "/assets/$build/$file" "$RUNNER_TEMP/$file")
               [ "$status" = 200 ] && [ -s "$RUNNER_TEMP/$file" ] || return 1
             done
             grep -Fq './pricing.js' "$RUNNER_TEMP/app.js" || return 1
             grep -Fq 'mountPricing' "$RUNNER_TEMP/pricing.js" || return 1
+            grep -Fq './accounts.js' "$RUNNER_TEMP/app.js" || return 1
+            grep -Fq 'mountAccounts' "$RUNNER_TEMP/accounts.js" || return 1
+            grep -Fq 'id="login-username"' "$RUNNER_TEMP/index.html" || return 1
             echo "frontend build verified: $build"
           }
           attempt=1
@@ -86,7 +123,10 @@ jobs:
             health=$(probe /api/health "$RUNNER_TEMP/health.json")
             index=$(probe / "$RUNNER_TEMP/index.html")
             protected=$(probe /api/meta)
-            if [ "$health" = "200" ] && [ "$index" = "200" ] && [ "$protected" = "401" ] && verify_assets; then
+            session=$(probe /api/session "$RUNNER_TEMP/session.json")
+            if [ "$health" = "200" ] && [ "$index" = "200" ] && [ "$protected" = "401" ] &&
+              [ "$session" = "200" ] && jq -e '.data.authenticated == false and .data.passwordRequired == true and .data.user == null' "$RUNNER_TEMP/session.json" > /dev/null &&
+              verify_assets; then
               echo "public probe ok: health=$health index=$index protected=$protected (attempt $attempt)"
               exit 0
             fi

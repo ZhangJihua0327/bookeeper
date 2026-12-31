@@ -13,7 +13,7 @@
   </head>
   <body>
     <div id="login" class="login hidden">
-      <form class="login-card" id="login-form">
+      <form class="login-card" id="login-form" method="post">
         <div class="login-brand">
           <span class="logo">B</span>
           <div>
@@ -22,11 +22,24 @@
           </div>
         </div>
         <label class="field">
-          <span>访问密码</span>
-          <input id="login-password" type="password" autocomplete="current-password" placeholder="请输入访问密码" required />
+          <span>账号</span>
+          <input id="login-username" name="username" type="text" value="admin" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+        </label>
+        <div class="field">
+          <label for="login-password">密码</label>
+          <div class="password-box">
+            <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" required />
+            <button type="button" class="password-toggle" data-password-for="login-password" aria-controls="login-password" aria-label="显示密码" aria-pressed="false">显示</button>
+          </div>
+        </div>
+        <label class="remember-login">
+          <input id="login-remember" type="checkbox" name="remember" checked />
+          <span>保持登录</span>
+          <small>公用设备请取消勾选</small>
         </label>
         <p class="login-error" id="login-error" role="alert"></p>
-        <button class="btn btn-primary btn-block" type="submit">进入</button>
+        <button class="btn btn-primary btn-block" type="submit">登录</button>
+        <p class="login-hint">默认账号 <b>admin</b>，沿用原访问密码。</p>
       </form>
     </div>
 
@@ -67,6 +80,10 @@
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
             <span>记一笔</span>
           </button>
+          <button class="btn btn-ghost" id="account-btn" type="button" title="账户中心" aria-label="账户中心" aria-haspopup="dialog" aria-controls="account-dialog" hidden>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M4.5 20a7.5 6 0 0 1 15 0"/></svg>
+            <span>账户</span>
+          </button>
           <button class="btn btn-ghost" id="logout-btn" type="button" title="退出登录" aria-label="退出登录">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5M10 12h11m-5-5 5 5-5 5"/></svg>
             <span>退出</span>
@@ -93,6 +110,21 @@
         </div>
       </div>
     </div>
+
+    <dialog id="account-dialog" aria-labelledby="account-title">
+      <header class="account-head">
+        <h2 id="account-title" tabindex="-1">账户中心</h2>
+        <button type="button" class="btn btn-sm btn-ghost" data-account-action="close" aria-label="关闭账户中心">关闭</button>
+        <button type="button" class="btn btn-sm" data-account-action="logout" hidden>退出登录</button>
+      </header>
+      <nav class="segmented" id="account-tabs" aria-label="账户设置">
+        <button type="button" data-account-page="profile">我的账户</button>
+        <button type="button" data-account-page="sessions">登录设备</button>
+        <button type="button" data-account-page="members" hidden>成员管理</button>
+      </nav>
+      <div id="account-feedback" role="status" aria-live="polite" hidden></div>
+      <div id="account-content"></div>
+    </dialog>
 
     <dialog id="amount-dialog" aria-labelledby="amount-title">
       <form method="dialog">

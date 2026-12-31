@@ -163,9 +163,23 @@ export interface OcrResult {
   entries: OcrEntry[];
 }
 
+export type Role = "admin" | "editor" | "viewer";
+
+export interface AccountInfo {
+  id: number;
+  username: string;
+  display_name: string;
+  role: Role;
+  disabled: boolean;
+  must_change: boolean;
+  revision: number;
+}
+
 export interface SessionData {
   authenticated: boolean;
   passwordRequired: boolean;
+  user: AccountInfo | null;
+  expires_at: number | null;
 }
 
 export interface LunarYear {

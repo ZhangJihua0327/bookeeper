@@ -1,20 +1,12 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { TLSSocket } from "node:tls";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  buildSessionCookie,
-  clearSessionCookie,
-  createLoginLimiter,
-  parseCookies,
-  safeEqual,
-  SESSION_COOKIE,
-  signSession,
-  verifySession,
-} from "./auth.js";
+import { AuthError } from "./auth.js";
+import { createAuthGateway } from "./accounts.js";
+import type { AccountStore } from "./account-store.js";
 import {
   validatePricingFormula,
   evaluateFormula,
@@ -35,7 +27,7 @@ import { DEFAULT_OCR_MODEL, recognizeLedger } from "./ocr.js";
 import { DICT_KINDS, formatDate, isDictKind, isScope, SCOPE_KEYS, SCOPES, scopeDef, toFormulaValues } from "./scopes.js";
 import type {
   DashboardData, DecoratedRecord, DictPatch, EvaluationData, Formulas, GroupBy, GroupTotals, LedgerRecord,
-  MetaData, OcrResult, RecordFilters, RecordInput, SessionData,
+  MetaData, OcrResult, RecordFilters, RecordInput,
 } from "../shared/types.js";
 import type { BatchRecordItem, LedgerStore } from "./ledger-store.js";
 import { DEFAULT_FORMULAS } from "./seed.js";
@@ -70,12 +62,14 @@ export class HttpError extends Error {
 }
 
 type AppConfig = Pick<typeof import("./config.js").config, "appPassword" | "sessionSecret" | "sessionTtlMs" | "timeZone"> & {
+  publicOrigin?: string;
   dashscope?: (typeof import("./config.js").config)["dashscope"];
 };
 
 type Logger = Pick<Console, "error">;
 
 interface AppOptions {
+  accounts?: AccountStore;
   store: LedgerStore;
   config: AppConfig;
   logger?: Logger;
@@ -90,12 +84,12 @@ interface ApiOptions {
   store: LedgerStore;
   config: AppConfig;
   logger: Logger;
-  limiter: ReturnType<typeof createLoginLimiter>;
+  auth: ReturnType<typeof createAuthGateway>;
   enqueueWrite: (task: () => Promise<void>) => Promise<void>;
 }
 
-export function createApp({ store, config, logger = console }: AppOptions) {
-  const limiter = createLoginLimiter();
+export function createApp({ store, accounts, config, logger = console }: AppOptions) {
+  const auth = createAuthGateway(config, accounts, readJson, json);
   // 单进程部署。串行执行账单和计价写入，避免重新核价到写库之间插入另一笔变更。
   // 请求体解析和只读试算不占用队列，单次失败不阻塞后续保存。
   let tail = Promise.resolve();
@@ -118,17 +112,19 @@ export function createApp({ store, config, logger = console }: AppOptions) {
 
       const url = new URL(target, "http://localhost");
       const path = decodeURIComponent(url.pathname);
-      await handleApi({ request, response, url, path, method, store, config, logger, limiter, enqueueWrite });
+      await handleApi({ request, response, url, path, method, store, config, logger, auth, enqueueWrite });
     } catch (error) {
       if (error instanceof PricingError) {
         json(response, 400, { ok: false, error: error.message, code: "invalid_pricing" });
         return;
       }
-      if (error instanceof HttpError) {
+      if (error instanceof HttpError || error instanceof AuthError) {
         json(response, error.status, { ok: false, error: error.message, code: error.code });
         return;
       }
-      logger.error?.("[app] 未处理的错误", error);
+      // 数据库异常可能附带参数和 SQL。只记录错误类型及代码。
+      logger.error?.("[app] 未处理的错误", error instanceof Error
+        ? { name: error.name, code: (error as NodeJS.ErrnoException).code } : { name: "UnknownError" });
       if (!response.headersSent) {
         json(response, 500, { ok: false, error: "服务器内部错误" });
       } else {
@@ -138,7 +134,7 @@ export function createApp({ store, config, logger = console }: AppOptions) {
   };
 }
 
-async function handleApi({ request, response, url, path, method, store, config, logger, limiter, enqueueWrite }: ApiOptions) {
+async function handleApi({ request, response, url, path, method, store, config, logger, auth, enqueueWrite }: ApiOptions) {
   // ---------- 公开接口 ----------
   if (method === "GET" && path === "/api/health") {
     const dbOk = await store.ping().catch(() => false);
@@ -152,42 +148,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
     return;
   }
 
-  if (method === "GET" && path === "/api/session") {
-    const authenticated = isAuthenticated(request, config);
-    json(response, 200, { ok: true, data: { authenticated, passwordRequired: Boolean(config.appPassword) } satisfies SessionData });
-    return;
-  }
-
-  if (method === "POST" && path === "/api/login") {
-    const body = await readJson(request);
-    if (!config.appPassword) throw new HttpError(400, "服务未设置访问密码，直接打开即可");
-    const key = clientKey(request);
-    const limit = limiter.check(key);
-    if (!limit.allowed) throw new HttpError(429, "尝试次数过多，请稍后再试");
-
-    const password = String(body.password ?? "");
-    if (!password || !safeEqual(password, config.appPassword)) {
-      throw new HttpError(401, "密码不正确");
-    }
-
-    limiter.reset(key);
-    const token = signSession(config.sessionSecret, config.sessionTtlMs);
-    const cookie = buildSessionCookie(token, { ttlMs: config.sessionTtlMs, secure: isSecure(request) });
-    response.setHeader("Set-Cookie", cookie);
-    json(response, 200, { ok: true, data: { authenticated: true } });
-    return;
-  }
-
-  if (method === "POST" && path === "/api/logout") {
-    response.setHeader("Set-Cookie", clearSessionCookie());
-    json(response, 200, { ok: true, data: { authenticated: false } });
-    return;
-  }
-
-  // ---------- 以下接口需要登录 ----------
-  if (!isAuthenticated(request, config)) {
-    throw new HttpError(401, "请先登录", "unauthorized");
-  }
+  if (await auth(request, response, path, method)) return;
 
   if (method === "GET" && path === "/api/meta") {
     const [dicts, formulas, prices, versions] = await Promise.all([
@@ -601,7 +562,7 @@ function loadStaticSite() {
   const files = new Map<string, Buffer>();
   const index = readFileSync(join(PUBLIC_DIR, "index.html"));
   const hash = createHash("sha256").update(index);
-  const assets = ["app.js", "pricing.js", "styles.css", "board.css", "entry.css", "pricing.css"];
+  const assets = ["app.js", "pricing.js", "accounts.js", "styles.css", "board.css", "entry.css", "pricing.css"];
   for (const name of assets) {
     const bytes = readFileSync(join(PUBLIC_DIR, name));
     files.set("/" + name, bytes);
@@ -635,6 +596,8 @@ function serveStatic(response: ServerResponse, path: string, method: string) {
     "Content-Type": type,
     "Content-Length": content.length,
     "Cache-Control": cache,
+    "Content-Security-Policy": "script-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'",
+    "Referrer-Policy": "same-origin",
     "X-Content-Type-Options": "nosniff",
   });
   if (method === "HEAD") {
@@ -886,25 +849,6 @@ function csvCell(value: unknown) {
 }
 
 // ---------------------------------------------------------------- 基础设施
-
-function isAuthenticated(request: IncomingMessage, config: AppConfig) {
-  if (!config.appPassword) return true;
-  const cookies = parseCookies(request.headers.cookie);
-  return verifySession(config.sessionSecret, cookies[SESSION_COOKIE]);
-}
-
-function isSecure(request: IncomingMessage) {
-  const proto = String(request.headers["x-forwarded-proto"] || "").split(",")[0].trim();
-  return proto === "https" || Boolean((request.socket as TLSSocket)?.encrypted);
-}
-
-function clientKey(request: IncomingMessage) {
-  return (
-    String(request.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
-    request.socket?.remoteAddress ||
-    "unknown"
-  );
-}
 
 async function readJson(request: IncomingMessage, limit = BODY_LIMIT): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];

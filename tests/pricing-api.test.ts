@@ -26,17 +26,26 @@ async function fixture(t: TestContext) {
   // 不依赖默认泵车公式中的特定客户和起步价。
   await store.saveFormula({ scope: "pump", volume_formula: "方量", amount_formula: "10 * 方量", amount_decimals: 2 });
   await store.saveFormula({ scope: "mixer", volume_formula: "算式(备注)", amount_formula: "30 * 方量", amount_decimals: 2 });
-  const config = { appPassword: "", sessionSecret: "pricing-test", sessionTtlMs: 60000, timeZone: "Asia/Shanghai" };
+  const config = { appPassword: "pricing-test-only", sessionSecret: "pricing-test", sessionTtlMs: 60000, timeZone: "Asia/Shanghai" };
   const server = http.createServer(createApp({ store, config, logger }));
+  // 多个独立服务可能先后使用同一临时端口，避免跨测试复用已关闭的连接。
+  server.maxRequestsPerSocket = 1;
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const base = "http://127.0.0.1:" + address.port;
 
+  const login = await fetch(base + "/api/login", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: config.appPassword }),
+  });
+  assert.equal(login.status, 200);
+  await login.json();
+  const cookie = login.headers.get("set-cookie")!.split(";")[0];
+
   async function request<T = unknown>(path: string, body?: unknown, expectedStatus = 200): Promise<T> {
-    const response = await fetch(base + path, body === undefined ? {} : {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    const response = await fetch(base + path, body === undefined ? { headers: { cookie } } : {
+      method: "POST", headers: { cookie, "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const result = await response.json() as { ok: boolean; data: T; error?: string };
     assert.equal(response.status, expectedStatus, path + " " + (result.error ?? ""));
@@ -46,7 +55,7 @@ async function fixture(t: TestContext) {
 
   const preview = (draft: Draft) => request<PricingPreview>(previewPath, draft);
   const publish = (draft: Draft, token: string) => request<PricingVersion>(versionsPath, { ...draft, token }, 201);
-  return { store, base, request, preview, publish };
+  return { store, base, request, preview, publish, cookie };
 }
 
 function standard(rate = 20, minimum = 0): Extract<PricingPlan, { mode: "standard" }> {
@@ -58,7 +67,7 @@ function pump(entry_date: string, volume: number, customer_name = "甲厂", amou
 }
 
 test("补发和同日修订只影响指定车种到下一生效日前的记录，保留手填金额和旧版本", async t => {
-  const { store, request, preview, publish, base } = await fixture(t);
+  const { store, request, preview, publish, base, cookie } = await fixture(t);
   const initial = await request<MetaData>("/api/meta");
   assert.ok(initial.pricing.base.pump && initial.pricing.base.mixer);
   assert.deepEqual(initial.pricing.versions, []);
@@ -102,7 +111,7 @@ test("补发和同日修订只影响指定车种到下一生效日前的记录�
   assert.deepEqual(byId.map(row => row.amount), [800, 800, 682, 600, 800, 999, 0]);
   assert.deepEqual(byId.slice(-2).map(row => row.amount_source), ["manual", "manual"]);
 
-  const csv = await fetch(base + "/api/export.csv" + septemberQuery);
+  const csv = await fetch(base + "/api/export.csv" + septemberQuery, { headers: { cookie } });
   assert.equal(csv.status, 200);
   // 此组样本均不含逗号、引号和换行，可按列直接与看板核对。
   const lines = (await csv.text()).trimEnd().split(/\r?\n/).slice(1);

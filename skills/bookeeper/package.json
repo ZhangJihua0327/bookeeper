@@ -1,0 +1,9 @@
+{
+  "name": "bookeeper-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": { "bookeeper": "scripts/bookeeper.mjs" },
+  "engines": { "node": ">=20" },
+  "files": ["scripts/bookeeper.mjs", "SKILL.md", "agents/openai.yaml"]
+}

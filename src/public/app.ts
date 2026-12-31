@@ -1,5 +1,6 @@
 /* Bookeeper 前端：原生 DOM，无第三方运行时依赖。 */
 
+import { mountAccounts } from "./accounts.js";
 import { mountPricing } from "./pricing.js";
 import type {
   DashboardData, DecoratedRecord, DictKind, DictOption, GroupBy, GroupTotals, MetaData,
@@ -140,6 +141,7 @@ class ApiError extends Error {
 }
 
 async function api<T = unknown>(path: string, { method = "GET", body }: { method?: string; body?: unknown } = {}) {
+  const generation = sessionGeneration;
   const headers = new Headers();
   const init: RequestInit = { method, credentials: "same-origin", headers, cache: "no-store" };
   if (body !== undefined) {
@@ -155,8 +157,9 @@ async function api<T = unknown>(path: string, { method = "GET", body }: { method
     payload = {};
   }
 
-  if (response.status === 401) {
-    showLogin();
+  if (generation !== sessionGeneration) throw new ApiError("登录状态已变化", 401, null);
+  if (response.status === 401 && path !== "/api/login") {
+    clearAccess("登录已失效，请重新登录。");
     throw new ApiError(payload.error || "请先登录", 401, payload.data);
   }
   if (!response.ok || payload.ok !== true) {
@@ -200,6 +203,8 @@ document.addEventListener("click", (event) => {
 });
 
 function recordActions(id: number) {
+  if (!allowedTab("entry")) return "";
+  if (!allowedTab("config")) return '<button class="btn btn-sm" type="button" data-edit="' + id + '">编辑</button>';
   return `<button class="btn btn-sm" type="button" data-edit="${id}">编辑</button>
     <button type="button" class="btn btn-sm more-toggle" data-more="${id}" aria-label="记录 #${id} 的更多操作" aria-expanded="false">
       <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3.5"/></svg>
@@ -255,6 +260,43 @@ window.addEventListener("resize", closeRecordMenu);
 
 /* ---------------------------------------------------------------- 登录 */
 
+let currentSession: SessionData | null = null;
+let releaseAccounts: (() => void) | undefined;
+let expiryTimer = 0;
+let loginPending = false;
+let sessionGeneration = 0;
+const sessionEvents = typeof BroadcastChannel === "function" ? new BroadcastChannel("bookeeper-account") : null;
+
+function allowedTab(tab: Tab) {
+  const role = currentSession?.user?.role;
+  return tab === "board" || (tab === "entry" && (role === "admin" || role === "editor")) ||
+    (tab === "config" && role === "admin");
+}
+
+function clearAccess(message = "") {
+  ++sessionGeneration;
+  window.clearTimeout(expiryTimer);
+  releaseAccounts?.();
+  releaseAccounts = undefined;
+  currentSession = null;
+  if (!requiredElement("#save-dialog").classList.contains("hidden")) $("#save-dialog-cancel")?.click();
+  requiredElement("#save-dialog-summary").textContent = "";
+  resetEntrySession();
+  ++boardRequest;
+  state.dashboard = null;
+  state.boardInitialized = false;
+  state.filters = { scope: "all", from: "", to: "", customer: "", model: "", q: "", quick: "month" };
+  configSection = "names";
+  pricingDirty = null;
+  selectedDay = "";
+  editOrigin = null;
+  restoreScroll = null;
+  for (const tab of TABS) requiredElement("#view-" + tab).replaceChildren();
+  state.meta = null;
+  showLogin();
+  requiredElement("#login-error").textContent = message;
+}
+
 function showLogin() {
   const dialog = requiredElement<HTMLDialogElement>("#amount-dialog");
   if (dialog.open) dialog.close();
@@ -269,46 +311,67 @@ function showLogin() {
   $("#login-password")?.focus();
 }
 
-function showApp() {
-  requiredElement("#login").classList.add("hidden");
-  requiredElement("#app").classList.remove("hidden");
+function watchExpiry() {
+  window.clearTimeout(expiryTimer);
+  if (!currentSession?.expires_at) return;
+  const ms = currentSession.expires_at - Date.now();
+  if (ms <= 0) return clearAccess("登录已过期，请重新登录。");
+  expiryTimer = window.setTimeout(watchExpiry, Math.min(ms, 86400000));
 }
 
-requiredElement("#login-form").addEventListener("submit", async (event) => {
+requiredElement("#login-form").addEventListener("submit", async event => {
   event.preventDefault();
-  const password = requiredElement<HTMLInputElement>("#login-password").value;
+  if (loginPending) return;
+  const username = requiredElement<HTMLInputElement>("#login-username").value.trim();
+  const password = requiredElement<HTMLInputElement>("#login-password");
+  const remember = requiredElement<HTMLInputElement>("#login-remember").checked;
+  const button = requiredElement<HTMLButtonElement>("#login-form [type=submit]");
+  const previous = button.textContent;
+  loginPending = true;
+  button.disabled = true;
+  button.textContent = "正在登录…";
+  requiredElement("#login-error").textContent = "";
   try {
-    await api("/api/login", { method: "POST", body: { password } });
-    requiredElement("#login-error").textContent = "";
-    requiredElement<HTMLInputElement>("#login-password").value = "";
-    await afterLogin();
+    const session = await api<SessionData>("/api/login", { method: "POST", body: { username, password: password.value, remember } });
+    sessionEvents?.postMessage("changed");
+    await afterLogin(session);
   } catch (error) {
     requiredElement("#login-error").textContent = errorMessage(error);
+    password.focus();
+  } finally {
+    password.value = "";
+    button.disabled = false;
+    button.textContent = previous;
+    loginPending = false;
   }
 });
 
 requiredElement("#logout-btn").addEventListener("click", async () => {
-  if (savingRows) return toast("正在保存，请稍候");
+  if (savingRows || $("#pricing-editor")?.inert || $("#price-form")?.inert) return toast("正在保存，请稍候");
   if ((hasEntryDraft() || hasConfigDraft()) && !window.confirm("退出会清除未保存的录入或配置，确定退出？")) return;
   try {
     await api("/api/logout", { method: "POST", body: {} });
   } catch (error) {
     return toast(errorMessage(error), true);
   }
-  resetEntrySession();
-  ++boardRequest;
-  state.dashboard = null;
-  state.boardInitialized = false;
-  state.filters = { scope: "all", from: "", to: "", customer: "", model: "", q: "", quick: "month" };
-  configSection = "names";
-  pricingDirty = null;
-  selectedDay = "";
-  editOrigin = null;
-  restoreScroll = null;
-  for (const tab of TABS) requiredElement("#view-" + tab).replaceChildren();
-  state.meta = null;
-  showLogin();
+  sessionEvents?.postMessage("changed");
+  clearAccess();
 });
+
+async function checkSession() {
+  const earlier = currentSession;
+  if (!earlier || document.hidden) return;
+  try {
+    const checked = await api<SessionData>("/api/session");
+    if (earlier !== currentSession) return;
+    if (!checked.authenticated || checked.user?.id !== earlier.user?.id ||
+        checked.user?.role !== earlier.user?.role || checked.user?.must_change !== earlier.user?.must_change) {
+      clearAccess("登录状态有变化，请重新登录。");
+    }
+  } catch { /* 网络暂时中断时，保留当前工作。 */ }
+}
+document.addEventListener("visibilitychange", checkSession);
+sessionEvents?.addEventListener("message", () => void checkSession());
 
 window.addEventListener("beforeunload", (event) => {
   if (state.meta && (savingRows || hasEntryDraft() || hasConfigDraft())) {
@@ -318,24 +381,34 @@ window.addEventListener("beforeunload", (event) => {
 });
 
 async function boot() {
-  let session: SessionData | null = null;
-  try {
-    session = await api<SessionData>("/api/session");
-  } catch {
-    session = null;
-  }
-
-  if (!session || (session.passwordRequired && !session.authenticated)) {
-    showLogin();
-    return;
-  }
-  await afterLogin();
+  const session = await api<SessionData>("/api/session");
+  if (!session?.authenticated || !session.user) return showLogin();
+  await afterLogin(session);
 }
 
-async function afterLogin() {
-  state.meta = await api<MetaData>("/api/meta");
+async function afterLogin(session: SessionData) {
+  if (!session.authenticated || !session.user) return clearAccess("请重新登录。");
+  const wasActive = !!state.meta && currentSession?.user?.id === session.user.id;
+  releaseAccounts?.();
+  currentSession = session;
+  releaseAccounts = mountAccounts(session, api, async next => {
+    sessionEvents?.postMessage("changed");
+    try {
+      await afterLogin(next);
+      if (currentSession === next) toast("密码已更新，其他设备已退出");
+    } catch {
+      if (currentSession === next) clearAccess("密码已更新，加载账本失败，请用新密码重新登录。");
+    }
+  });
+  watchExpiry();
+  if (session.user.must_change || wasActive || currentSession !== session) return;
+  const meta = await api<MetaData>("/api/meta");
+  if (currentSession !== session) return;
+  state.meta = meta;
   if (!state.entry.date) state.entry.date = state.meta.today;
-  showApp();
+  for (const tab of TABS) requiredElement('[data-tab="' + tab + '"]').hidden = !allowedTab(tab);
+  requiredElement("#login").classList.add("hidden");
+  requiredElement("#app").classList.remove("hidden");
   const label = requiredElement<HTMLTimeElement>("#today-label");
   label.dateTime = state.meta.today;
   label.textContent = formatDateZh(state.meta.today).replace(/ /g, "").replace("·", " ");
@@ -384,13 +457,17 @@ function syncPageHeading() {
   requiredElement("#page-title").textContent = title;
   document.title = title + " · Bookeeper";
   const shortcut = requiredElement("#go-entry");
-  shortcut.hidden = state.tab !== "board";
+  shortcut.hidden = state.tab !== "board" || !allowedTab("entry");
   requiredElement("span", shortcut).textContent = editing ? "继续编辑" : hasEntryDraft() ? "继续录入" : "记一笔";
   requiredElement("svg", shortcut).toggleAttribute("hidden", !!editing || hasEntryDraft());
 }
 
 function switchTab(key: string, { syncHash = true } = {}) {
-  const tab = TABS.find((item) => item === key) ?? "board";
+  let tab = TABS.find((item) => item === key) ?? "board";
+  if (!allowedTab(tab)) {
+    tab = "board";
+    history.replaceState(null, "", "#board");
+  }
   if (savingRows && state.tab === "entry") {
     if (!syncHash) history.replaceState(null, "", "#entry");
     return toast("正在保存，请稍候");
@@ -2113,7 +2190,8 @@ function syncBoardActions() {
   const dirty = filterParams(draft) !== filterParams() || !requiredElement<HTMLFormElement>("#filter-form").checkValidity();
   requiredElement("#filter-status").hidden = !dirty;
   const disabled = dirty || !state.dashboard;
-  requiredElement<HTMLButtonElement>("#export-btn").disabled = disabled;
+  requiredElement<HTMLButtonElement>("#export-btn").hidden = !allowedTab("entry");
+  requiredElement<HTMLButtonElement>("#export-btn").disabled = disabled || !allowedTab("entry");
   for (const button of $$("#detail-table button")) {
     if (button instanceof HTMLButtonElement) button.disabled = disabled;
   }
@@ -2653,7 +2731,7 @@ viewBoard.addEventListener("click", async (event) => {
   }
 
   if (closest(event.target, "#export-btn")) {
-    if (!syncBoardActions()) return;
+    if (!allowedTab("entry") || !syncBoardActions()) return;
     window.location.href = `/api/export.csv?${filterParams()}`;
     return;
   }
@@ -3007,8 +3085,7 @@ async function refreshDicts(kind: DictKind) {
 /* ---------------------------------------------------------------- 启动 */
 
 boot().catch((error) => {
-  console.error(error);
-  toast(errorMessage(error) || "初始化失败", true);
+  clearAccess(errorMessage(error) || "初始化失败，请稍后重试");
 });
 
 function watchForNewBuild() {

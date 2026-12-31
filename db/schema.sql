@@ -63,3 +63,28 @@ CREATE TABLE IF NOT EXISTS pricing_versions (
   UNIQUE KEY uk_pricing_previous (scope, previous_id),
   KEY idx_pricing_scope_id (scope, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS accounts (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  username VARCHAR(128) NOT NULL,
+  display_name VARCHAR(128) NOT NULL,
+  role ENUM('admin', 'editor', 'viewer') NOT NULL,
+  password_hash VARCHAR(512) NOT NULL,
+  disabled BOOLEAN NOT NULL DEFAULT FALSE,
+  must_change BOOLEAN NOT NULL DEFAULT TRUE,
+  revision INT UNSIGNED NOT NULL DEFAULT 1,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_accounts_username (username)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+CREATE TABLE IF NOT EXISTS account_sessions (
+  token_hash VARCHAR(128) NOT NULL,
+  user_id INT UNSIGNED NOT NULL,
+  device VARCHAR(512) NOT NULL,
+  created_at BIGINT UNSIGNED NOT NULL,
+  last_seen BIGINT UNSIGNED NOT NULL,
+  expires_at BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (token_hash),
+  KEY idx_sessions_user_expiry (user_id, expires_at),
+  CONSTRAINT fk_sessions_account FOREIGN KEY (user_id) REFERENCES accounts (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

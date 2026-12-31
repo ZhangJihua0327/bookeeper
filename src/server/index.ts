@@ -5,6 +5,8 @@ import { config } from "./config.js";
 import { createPool, waitForDatabase } from "./db.js";
 import { migrateAndSeed } from "./seed.js";
 import { MysqlStore } from "./store.js";
+import { MysqlAccountStore } from "./account-store.js";
+import { initializeAccounts } from "./accounts.js";
 
 const log = console;
 
@@ -17,14 +19,13 @@ async function main() {
   const store = new MysqlStore(pool);
   await migrateAndSeed(store, log);
 
-  const app = createApp({ store, config, logger: log });
+  const accounts = new MysqlAccountStore(pool);
+  await initializeAccounts(accounts, config.appPassword);
+  const app = createApp({ store, accounts, config, logger: log });
   const server = http.createServer(app);
 
   server.listen(config.port, "0.0.0.0", () => {
     log.info(`[boot] HTTP 服务已就绪：http://0.0.0.0:${config.port}`);
-    if (!config.appPassword) {
-      log.warn("[boot] 未设置 APP_PASSWORD，页面与接口无访问限制");
-    }
   });
 
   const shutdown = async (signal: NodeJS.Signals) => {

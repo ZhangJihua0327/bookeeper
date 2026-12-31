@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bookeeper 车辆账本"
+  short_description: "查询泵车和搅拌车账单、核对计价、导出明细并预览批量录入"
+  default_prompt: "使用 $bookeeper 查看本月泵车和搅拌车的出车笔数、总方量和金额。"
