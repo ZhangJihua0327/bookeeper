@@ -187,6 +187,8 @@ export interface MetaData {
   variables: string[];
   functions: { name: string; syntax: string; description: string }[];
   today: string;
+  timeZone?: string;
+  serverTime?: number;
   lunar: LunarYear | null;
 }
 

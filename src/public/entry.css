@@ -1,4 +1,81 @@
 /* 录入表单 */
+#save-dialog .dialog-card {
+  min-width: 0;
+  max-width: 530px;
+  gap: 12px;
+}
+body:has(#save-dialog:not(.hidden)) { overflow: hidden; }
+#save-dialog .dialog-title { font-size: 17px; }
+#save-dialog .dialog-summary { font-weight: 600; font-size: 14px; }
+#volume-advice:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+.save-notice {
+  margin: 0;
+  border: 1px solid #f0d9a8;
+  background: var(--warn-soft);
+  color: #92400e;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+  border-radius: 10px;
+}
+#save-recovery:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+#save-recovery p { margin: 2px 0 0; }
+#save-recovery .btn { background: white; }
+.save-list {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  min-height: 76px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  max-height: min(42dvh, 390px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.save-list:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.save-line {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) minmax(80px, max-content);
+  padding: 11px 12px;
+  align-items: start;
+  gap: 3px 10px;
+  font-variant-numeric: tabular-nums;
+}
+.save-line + .save-line { border-top: 1px solid var(--line); }
+.save-line.has-match { background: var(--warn-soft); }
+.save-index { background: var(--panel-3); color: var(--muted); border-radius: 7px; text-align: center; font-size: 12px; line-height: 22px; }
+.save-line.has-match .save-index { color: #92400e; background: #fde68a; }
+.save-values { color: var(--brand-strong); text-align: right; max-width: 148px; }
+.save-values span, .save-vehicle { display: block; font-size: 12px; color: var(--muted); }
+.save-remark, .save-match { grid-column: 2 / -1; font-size: 13px; }
+.save-remark { color: var(--ink-2); white-space: pre-wrap; }
+.save-match { color: #92400e; font-weight: 600; }
+@media (max-width: 540px) {
+  #save-dialog { padding: 10px; }
+  #save-dialog .dialog-card { padding: 16px 12px 12px; gap: 10px; max-height: calc(100dvh - 20px); }
+  #save-dialog .dialog-date { padding: 9px 10px; gap: 6px; }
+  #save-dialog .dialog-date b { font-size: 17px; }
+  #save-dialog .dialog-actions .btn { padding: 10px 4px; }
+  .save-line { padding: 10px 8px; column-gap: 7px; }
+  .save-values { max-width: 110px; }
+}
+
 #view-entry .entry-composer {
   --foot-offset: calc(var(--nav-bottom, 0px) + 108px);
   min-width: 0;

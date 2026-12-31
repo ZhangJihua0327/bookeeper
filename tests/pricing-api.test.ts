@@ -28,10 +28,11 @@ async function fixture(t: TestContext) {
   await store.saveFormula({ scope: "mixer", volume_formula: "算式(备注)", amount_formula: "30 * 方量", amount_decimals: 2 });
   const config = { appPassword: "pricing-test-only", sessionSecret: "pricing-test", sessionTtlMs: 60000, timeZone: "Asia/Shanghai" };
   const server = http.createServer(createApp({ store, config, logger }));
-  // 多个独立服务可能先后使用同一临时端口，避免跨测试复用已关闭的连接。
-  server.maxRequestsPerSocket = 1;
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const base = "http://127.0.0.1:" + address.port;
@@ -65,6 +66,27 @@ function standard(rate = 20, minimum = 0): Extract<PricingPlan, { mode: "standar
 function pump(entry_date: string, volume: number, customer_name = "甲厂", amount_override: number | null = null): RecordInput {
   return { scope: "pump", entry_date, volume, truck_model: "一号", customer_name, remark: "", amount_override };
 }
+
+test("核价状态随 CSV 明细导出，缺单价仍按保底计费，手填零元正常", async t => {
+  const { store, base, cookie } = await fixture(t);
+  await onlyCustomerPrice(store);
+  await store.saveFormula({ scope: "pump", volume_formula: "方量", amount_formula: "max(800, 单价 * 方量)", amount_decimals: 2 });
+  const missing = await store.createRecord(pump("2026-12-01", 8, "乙厂"));
+  const manual = await store.createRecord(pump("2026-12-01", 8, "丙厂", 0));
+  const response = await fetch(base + "/api/export.csv?scope=pump", { headers: { cookie } });
+  assert.equal(response.status, 200);
+  const [titles, ...lines] = (await response.text()).trimEnd().split(/\r?\n/);
+  assert.ok(titles.endsWith("计价方式,记录编号,核价状态"));
+  assert.ok(lines.some(line => line.endsWith(`,800,,公式,${missing.id},缺单价`)));
+  assert.ok(lines.some(line => line.endsWith(`,0,,手动,${manual.id},正常`)));
+});
+
+test("超长备注阻止整批写入，不静默截掉结尾", async t => {
+  const { request, store } = await fixture(t);
+  const row = pump("2026-12-01", 12);
+  await request("/api/records/batch", { rows: [row, { ...row, remark: "字".repeat(1001) }] }, 400);
+  assert.equal((await store.listRecords()).length, 0);
+});
 
 test("补发和同日修订只影响指定车种到下一生效日前的记录，保留手填金额和旧版本", async t => {
   const { store, request, preview, publish, base, cookie } = await fixture(t);

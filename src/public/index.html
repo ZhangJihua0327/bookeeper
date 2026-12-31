@@ -95,7 +95,7 @@
       </main>
     </div>
 
-    <div class="dialog hidden" id="save-dialog" role="dialog" aria-modal="true" aria-labelledby="save-dialog-title" aria-describedby="save-dialog-date save-dialog-summary">
+    <div class="dialog hidden" id="save-dialog" role="dialog" aria-modal="true" aria-labelledby="save-dialog-title" aria-describedby="save-dialog-date save-dialog-summary save-dialog-notice">
       <div class="dialog-card">
         <h2 class="dialog-title" id="save-dialog-title">确认日期和这批记录</h2>
         <div class="dialog-date">
@@ -104,6 +104,8 @@
           <span class="dialog-date-tag" id="save-dialog-tag"></span>
         </div>
         <p class="dialog-summary" id="save-dialog-summary"></p>
+        <p class="save-notice" id="save-dialog-notice" role="status" hidden></p>
+        <ol class="save-list" id="save-dialog-list" aria-label="核对每笔记录" tabindex="0"></ol>
         <div class="dialog-actions">
           <button class="btn" type="button" id="save-dialog-cancel">返回修改</button>
           <button class="btn btn-primary" type="button" id="save-dialog-ok">确认录入</button>

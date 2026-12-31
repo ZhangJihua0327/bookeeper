@@ -88,3 +88,14 @@ CREATE TABLE IF NOT EXISTS account_sessions (
   KEY idx_sessions_user_expiry (user_id, expires_at),
   CONSTRAINT fk_sessions_account FOREIGN KEY (user_id) REFERENCES accounts (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;
+
+-- 成功批次保留编号回执，重试时只返回当时的结果，不重写或恢复已修改、删除的流水。
+CREATE TABLE IF NOT EXISTS record_batch_receipts (
+  account_id INT UNSIGNED NOT NULL,
+  request_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  rows_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  ids_json LONGTEXT NULL CHECK (JSON_VALID(ids_json)),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (account_id, request_id),
+  CONSTRAINT fk_record_batch_account FOREIGN KEY (account_id) REFERENCES accounts (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;

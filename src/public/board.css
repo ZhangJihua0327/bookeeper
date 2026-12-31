@@ -73,6 +73,19 @@
 #view-board .kpi-group small { margin-left: 3px; color: var(--muted); font-size: 12px; font-weight: 500; }
 #view-board .share-bar { position: absolute; bottom: 0; left: 0; right: 0; height: 3px; }
 
+/* 核价提示只在查询结果存在计价问题时提供定位操作。 */
+.board-pricing-alert { flex-wrap: wrap; align-items: center; }
+.board-pricing-alert .notice-body { flex: 1 1 280px; line-height: 1.65; }
+.price-review-controls { display: flex; gap: 6px; align-items: stretch; min-width: 0; flex: 0 1 350px; }
+#price-review { flex: 1; width: 0; min-width: 0; min-height: 36px; font-size: 13px; text-overflow: ellipsis; }
+#price-locate { min-width: 82px; min-height: 36px; }
+.amount-why.price-missing { color: var(--warn); }
+.amount-why.price-failed { color: var(--danger); }
+.amount-why .badge { display: block; width: fit-content; margin: 2px 0 0 auto; }
+#detail-table tr.price-review-target td, #detail-table .mob-row.price-review-target { background: var(--warn-soft); }
+#detail-table tr.price-review-target td:first-child,
+#detail-table .mob-row.price-review-target { box-shadow: inset 3px 0 var(--warn); }
+
 /* 已选日期、翻日、月历 */
 .board-daily .card-head { align-items: center; margin-bottom: 12px; gap: 8px; }
 #detail-desc { font-variant-numeric: tabular-nums; color: var(--ink-2); }
@@ -166,6 +179,9 @@
   #quick-dates button { flex: 1 0 auto; }
 }
 @media (max-width: 720px) {
+  .price-review-controls { flex: 1 1 100%; }
+  #price-review, #price-locate { min-height: 40px; }
+  #price-review { font-size: 16px; }
   #view-board .stack { gap: 10px; }
   #view-board .board-daily { padding: 11px; }
   #view-board .board-filters { padding: 8px 9px 4px; }

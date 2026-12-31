@@ -26,9 +26,9 @@ const help = [
   "输入  UTF-8 JSON 单笔、数组或 {\"rows\":[...]}，每批 1 至 200 笔，不接受 id。",
   "      scope、entry_date、customer_name，泵车需 truck_model，搅拌车需 remark。",
   "      volume 可按备注算式推算，amount_override 为手填金额，数字均用 JSON 数值。",
-  "      先用 add --json 预览，核对后将原输出交给 add --commit。",
+  "      先用 add --json 预览，核对后将含 request_id 的完整输出交给 add --commit。",
   "      提交需每笔 expected_volume 和 expected_amount，复算不符整批不会提交。",
-  "      提交中断时请先 list 核查，不要直接重试。",
+  "      提交中断时请先 list 核查，不要直接重试。replayed 为 true 表示返回旧回执，本次未新增。",
   "站点  默认 https://lollipopz.cn，可用 BOOKEEPER_URL 或 --base-url 指定。",
   "      仅支持 HTTPS 或回环地址 HTTP。BOOKEEPER_CONFIG_DIR 可指定会话目录。",
 ].join("\n");
@@ -221,6 +221,10 @@ function api(origin, token) {
     const result = await response.json().catch(() => null);
     if (!response.ok || result?.ok !== true || !result.data) {
       if (writing && response.ok) fail(uncertain);
+      if (writing && result?.code === "request_id_conflict") {
+        fail("该提交编号已用于其他内容。请先用 list 核查原记录，切勿更换编号直接重试。");
+      }
+      if (writing && result?.code === "invalid_request_id") fail("提交编号格式无效，请核对原预览的 request_id。");
       if (writing && result?.code === "batch_invalid") {
         const index = result.data?.problems?.[0]?.index;
         fail((Number.isInteger(index) ? "第 " + (index + 1) + " 笔" : "批次") + "未通过服务器校验，请重新预览。");
@@ -263,6 +267,11 @@ async function readRows(flags, add) {
   catch { fail("输入须为有效的 UTF-8 JSON。"); }
   const rows = Array.isArray(data) ? data : data?.rows ?? [data];
   if (!Array.isArray(rows) || !rows.length || rows.length > 200) fail("每批须有 1 至 200 笔。");
+  const requestId = data?.request_id;
+  if (requestId !== undefined && (typeof requestId !== "string" ||
+      !(/^[a-f0-9]{32}$/.test(requestId) || /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(requestId)))) {
+    fail("request_id 必须是 UUID 或 32 位小写十六进制字符串。请核对原预览。");
+  }
   const fields = ["scope", "entry_date", "customer_name", "truck_model", "volume", "remark",
     "amount_override", "expected_volume", "expected_amount"];
   rows.forEach((row, index) => {
@@ -284,11 +293,11 @@ async function readRows(flags, add) {
       invalid("缺少 expected_volume 或 expected_amount。请先预览并核对。");
     }
   });
-  return rows;
+  return { rows, requestId };
 }
 
 async function quoteOrAdd(request, flags, add) {
-  const rows = await readRows(flags, add);
+  const { rows, requestId } = await readRows(flags, add);
   const inputs = rows.map(({ expected_amount, expected_volume, ...input }) => input);
   const quote = await request("/api/pricing/quote", { rows: inputs });
   if (!Array.isArray(quote.rows) || quote.rows.length !== rows.length) fail("试算返回的笔数不符。");
@@ -304,10 +313,15 @@ async function quoteOrAdd(request, flags, add) {
     }
     return { ...inputs[index], expected_amount: item.amount, expected_volume: item.volume };
   });
-  if (!flags.commit) return { committed: false, rows: checked, details: quote.rows.map(item => item.detail || "") };
-  const result = await request("/api/records/batch", { rows: checked });
+  if (!flags.commit) {
+    const preview = { committed: false, rows: checked, details: quote.rows.map(item => item.detail || "") };
+    return add ? { ...preview, request_id: requestId ?? randomUUID() } : preview;
+  }
+  // 仅透传预览时保存的编号。旧预览不带编号，提交时临时生成无法保护后续重试。
+  const result = await request("/api/records/batch", { rows: checked, request_id: requestId });
   if (result.saved !== rows.length) fail("服务器确认的笔数不符，请先用 list 核查，切勿直接重试。");
-  return { committed: true, saved: result.saved, ids: result.ids };
+  const receipt = { committed: true, saved: result.saved, ids: result.ids };
+  return result.replayed === true ? { ...receipt, request_id: requestId, replayed: true, added: 0 } : receipt;
 }
 
 async function run() {

@@ -31,9 +31,11 @@ async function fixture(t: TestContext, accounts = new MemoryAccountStore(), appP
   await migrateAndSeed(store, logger);
   await initializeAccounts(accounts, appPassword);
   const server = http.createServer(createApp({ accounts, config, store, logger }));
-  server.maxRequestsPerSocket = 1;
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const base = "http://127.0.0.1:" + address.port;

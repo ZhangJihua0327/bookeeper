@@ -98,7 +98,8 @@ export function createAuthGateway(
     return done;
   }
 
-  return async function auth(request: IncomingMessage, response: ServerResponse, path: string, method: string) {
+  return async function auth(request: IncomingMessage, response: ServerResponse, path: string, method: string):
+    Promise<true | { accountId: number }> {
     const proxy = String(request.headers["x-forwarded-proto"] || "").split(",")[0].trim();
     const secure = config.publicOrigin ? config.publicOrigin.startsWith("https://") :
       proxy === "https" || !!(request.socket as TLSSocket)?.encrypted;
@@ -109,7 +110,7 @@ export function createAuthGateway(
     const key = token && hash(token);
     const reply = (data: unknown, status = 200) => {
       json(response, status, { ok: true, data });
-      return true;
+      return true as const;
     };
     const read = async () => {
       const body = await readJson(request, 16 * 1024);
@@ -261,6 +262,6 @@ export function createAuthGateway(
         }
       });
     }
-    return false;
+    return { accountId: me.id };
   };
 }

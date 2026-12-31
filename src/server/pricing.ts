@@ -12,6 +12,32 @@ type PriceIndex = ReturnType<typeof buildPriceIndex>;
 type Candidate = Omit<PricingVersion, "id">;
 export class PricingError extends Error {}
 
+// 与 MySQL 的 DECIMAL(12,3)、DECIMAL(12,2) 一致，按实际入库精度检查。
+const MAX_VOLUME = 999_999_999.999;
+export const MAX_STORED_MONEY = 9_999_999_999.99;
+
+export function pricingTextErrors(customer: string, truck: string, text: string, note = false) {
+  const errors: string[] = [];
+  const fields = [
+    ["客户名称", customer, 128], ["车型", truck, 64], ["备注", text, note ? 255 : 1000],
+  ] as const;
+  for (const [label, value, limit] of fields) {
+    // utf8mb4 的 VARCHAR 按字符计数。拒绝残缺的代理对，避免入库后变成替代字符。
+    if (/[\ud800-\udfff]/u.test(value)) errors.push(label + "中含有无效字符");
+    else if (Array.from(value).length > limit) errors.push(`${label}最多 ${limit} 个字符`);
+  }
+  return errors;
+}
+
+export function recordLimitErrors(row: RecordInput) {
+  const errors = pricingTextErrors(row.customer_name, row.truck_model, row.remark);
+  if (row.volume > MAX_VOLUME) errors.push(`方量不能超过 ${MAX_VOLUME}`);
+  if (row.amount_override != null && row.amount_override > MAX_STORED_MONEY) {
+    errors.push(`手填金额不能超过 ${MAX_STORED_MONEY} 元`);
+  }
+  return errors;
+}
+
 export function isValidDateText(value: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const [year, month, day] = value.split("-").map(Number);
@@ -112,7 +138,7 @@ export function checkedPlan(raw: unknown, scope: Scope, prices: UnitPrice[], ver
   const exceptions = input.exceptions.map((item) => {
     const x = object(item);
     const customer = typeof x.customer === "string" ? x.customer.trim() : "";
-    if (!customer || customer === "*" || customer.length > 128) throw new PricingError("请填写客户例外的具体客户名称");
+    if (!customer || customer === "*" || Array.from(customer).length > 128) throw new PricingError("请填写客户例外的具体客户名称");
     const from = checkedDate(x.from, "例外起始日期");
     const key = from + customer;
     if (seen.has(key)) throw new PricingError("同一客户的例外起始日期不能重复");
@@ -223,9 +249,9 @@ export function quote(raw: unknown, scope: Scope, context: PricingContext, draft
   const plan = version?.plan ?? context.base[scope];
   const row: LedgerRecord = {
     scope, id: 0, entry_date: date,
-    customer_name: String(input.customer_name ?? "").trim().slice(0, 128),
-    truck_model: String(input.truck_model ?? "").trim().slice(0, 64),
-    remark: String(input.remark ?? "").trim().slice(0, 1000),
+    customer_name: String(input.customer_name ?? "").trim(),
+    truck_model: String(input.truck_model ?? "").trim(),
+    remark: String(input.remark ?? "").trim(),
     amount_override: null, volume: 0,
   };
   if (input.amount_override != null && input.amount_override !== "") {
@@ -238,6 +264,8 @@ export function quote(raw: unknown, scope: Scope, context: PricingContext, draft
     row.volume = roundNumber(Number(input.volume), 3);
     if (row.volume < 0 || !Number.isFinite(Number(input.volume))) throw new PricingError("试算方量无效");
   }
+  const errors = recordLimitErrors(row);
+  if (errors.length) throw new PricingError(errors.join("；"));
   return priceRecord(row, plan, context.priceIndex, version?.effective_from);
 }
 

@@ -4,7 +4,7 @@ import { mountAccounts } from "./accounts.js";
 import { mountPricing } from "./pricing.js";
 import type {
   DashboardData, DecoratedRecord, DictKind, DictOption, GroupBy, GroupTotals, MetaData,
-  RecordFilters, RecordsData, Scope, ScopeDefinition, SessionData,
+  RecordFilters, RecordInput, RecordsData, Scope, ScopeDefinition, SessionData,
 } from "../shared/types.js";
 
 const TABS = ["board", "entry", "config"] as const;
@@ -17,6 +17,20 @@ const BOARD_GROUPS: [GroupBy, string][] = [
 ];
 
 type ChartMetric = "volume" | "amount";
+type BatchLine = {
+  id?: number;
+  expected_record?: RecordInput;
+  scope: Scope;
+  entry_date: string;
+  customer_name: string;
+  truck_model: string;
+  volume?: number;
+  remark: string;
+  amount_override?: number;
+  expected_volume: number;
+  expected_amount: number;
+};
+type Batch = { request_id: string; rows: BatchLine[] };
 type Filters = Required<Omit<RecordFilters, "limit">> & { quick: string };
 interface EntryRow {
   uid: string;
@@ -30,6 +44,7 @@ interface EntryRow {
   auto: number | null;
   autoError: string;
   autoDetail?: string;
+  quoteInput?: string;
   autoVolume: number | null;
   /** 保存前检查出来的问题；有值就标红，且整批都不会入库 */
   error: string;
@@ -50,6 +65,8 @@ interface AppState {
     scope: Scope;
     editingId: number | null;
     rows: EntryRow[];
+    pending?: Batch;
+    original?: RecordInput;
   };
 }
 
@@ -126,7 +143,7 @@ class ApiError extends Error {
   readonly status: number;
   readonly data: unknown;
 
-  constructor(message: string, status: number, data: unknown) {
+  constructor(message: string, status: number, data: unknown, readonly code?: string) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -134,17 +151,17 @@ class ApiError extends Error {
   }
 }
 
-async function api<T = unknown>(path: string, { method = "GET", body }: { method?: string; body?: unknown } = {}) {
+async function api<T = unknown>(path: string, { method = "GET", body, signal }: { method?: string; body?: unknown; signal?: AbortSignal } = {}) {
   const generation = sessionGeneration;
   const headers = new Headers();
-  const init: RequestInit = { method, credentials: "same-origin", headers, cache: "no-store" };
+  const init: RequestInit = { method, credentials: "same-origin", headers, cache: "no-store", signal };
   if (body !== undefined) {
     headers.set("Content-Type", "application/json");
     init.body = JSON.stringify(body);
   }
 
   const response = await fetch(path, init);
-  let payload: { data?: T; ok?: boolean; error?: string } = {};
+  let payload: { data?: T; ok?: boolean; error?: string; code?: string } = {};
   try {
     payload = await response.json();
   } catch {
@@ -153,11 +170,11 @@ async function api<T = unknown>(path: string, { method = "GET", body }: { method
 
   if (generation !== sessionGeneration) throw new ApiError("登录状态已变化", 401, null);
   if (response.status === 401 && path !== "/api/login") {
-    clearAccess("登录已失效，请重新登录。");
+    clearAccess("登录已失效，请重新登录。", path !== "/api/logout");
     throw new ApiError(payload.error || "请先登录", 401, payload.data);
   }
   if (!response.ok || payload.ok !== true) {
-    throw new ApiError(payload.error || `请求失败（${response.status}）`, response.status, payload.data);
+    throw new ApiError(payload.error || `请求失败（${response.status}）`, response.status, payload.data, payload.code);
   }
   return payload.data as T;
 }
@@ -177,9 +194,13 @@ function scopeDef(key: Scope) {
 }
 
 function amountButton(row: DecoratedRecord, mobile = false) {
-  const label = row.amount_error ? "公式错误" : fmt(row.amount, 4);
-  return `<button type="button" class="amount-why" data-amount-id="${row.id}"
-    aria-label="查看记录 #${row.id} 的计价过程，${label}">${label}${mobile && !row.amount_error ? "<small>元</small>" : ""}</button>`;
+  const failed = row.amount_source !== "manual" && Boolean(row.amount_error);
+  const missing = row.amount_source !== "manual" && row.price_missing;
+  const label = failed ? "公式错误" : fmt(row.amount, 4);
+  return `<button type="button" class="amount-why${failed ? " price-failed" : missing ? " price-missing" : ""}" data-amount-id="${row.id}"
+    aria-label="查看记录 #${row.id} 的计价过程，${label}${missing ? "，缺单价" : ""}">${label}${mobile && !failed ? "<small>元</small>" : ""}${
+      missing ? '<span class="badge badge-warn">缺单价</span>' : ""
+    }</button>`;
 }
 
 document.addEventListener("click", (event) => {
@@ -257,6 +278,9 @@ window.addEventListener("resize", closeRecordMenu);
 let currentSession: SessionData | null = null;
 let releaseAccounts: (() => void) | undefined;
 let expiryTimer = 0;
+let businessDayTimer = 0;
+let checkBusinessDay: (() => Promise<void>) | undefined;
+const chosenEntryDates = new WeakSet<AppState["entry"]>();
 let loginPending = false;
 let sessionGeneration = 0;
 const sessionEvents = typeof BroadcastChannel === "function" ? new BroadcastChannel("bookeeper-account") : null;
@@ -267,14 +291,51 @@ function allowedTab(tab: Tab) {
     (tab === "config" && role === "admin");
 }
 
-function clearAccess(message = "") {
+// 只在这个标签页的内存里短暂保留草稿。用新的对象隔离已发出但尚未结束的保存请求。
+let interruptedDraft: {
+  owner: number; revision: number; deadline: number;
+  entry: AppState["entry"]; suspended: AppState["entry"] | null;
+} | undefined;
+let draftTimer: number | undefined;
+
+function discardInterruptedDraft() {
+  window.clearTimeout(draftTimer);
+  interruptedDraft = undefined;
+}
+
+function copyDraft(entry: AppState["entry"]) {
+  const copy = { ...entry, rows: entry.rows.map(row => ({ ...row })) };
+  if (chosenEntryDates.has(entry)) chosenEntryDates.add(copy);
+  return copy;
+}
+
+function clearAccess(message = "", interrupted = false) {
+  const user = currentSession?.user;
+  if (!interrupted) discardInterruptedDraft();
+  if (interrupted && user && state.meta && allowedTab("entry") && hasEntryDraft()) {
+    discardInterruptedDraft();
+    const ttl = 15 * 60 * 1000;
+    interruptedDraft = {
+      owner: user.id, revision: user.revision, deadline: Date.now() + ttl,
+      entry: copyDraft(state.entry), suspended: suspendedDraft && copyDraft(suspendedDraft),
+    };
+    message += "请保留此页，15 分钟内用原账号登录可恢复录入。";
+    draftTimer = window.setTimeout(() => {
+      discardInterruptedDraft();
+      requiredElement("#login-error").textContent = "临时草稿已过期，请重新登录。";
+    }, ttl);
+  }
   ++sessionGeneration;
   window.clearTimeout(expiryTimer);
+  window.clearTimeout(businessDayTimer);
+  checkBusinessDay = undefined;
   releaseAccounts?.();
   releaseAccounts = undefined;
   currentSession = null;
   if (!requiredElement("#save-dialog").classList.contains("hidden")) $("#save-dialog-cancel")?.click();
   requiredElement("#save-dialog-summary").textContent = "";
+  requiredElement("#toast").textContent = "";
+  requiredElement("#toast").classList.remove("is-visible");
   resetEntrySession();
   ++boardRequest;
   state.dashboard = null;
@@ -309,7 +370,7 @@ function watchExpiry() {
   window.clearTimeout(expiryTimer);
   if (!currentSession?.expires_at) return;
   const ms = currentSession.expires_at - Date.now();
-  if (ms <= 0) return clearAccess("登录已过期，请重新登录。");
+  if (ms <= 0) return clearAccess("登录已过期，请重新登录。", true);
   expiryTimer = window.setTimeout(watchExpiry, Math.min(ms, 86400000));
 }
 
@@ -360,15 +421,17 @@ async function checkSession() {
     if (earlier !== currentSession) return;
     if (!checked.authenticated || checked.user?.id !== earlier.user?.id ||
         checked.user?.role !== earlier.user?.role || checked.user?.must_change !== earlier.user?.must_change) {
-      clearAccess("登录状态有变化，请重新登录。");
+      const expired = !checked.authenticated && !!earlier.expires_at && earlier.expires_at <= Date.now();
+      return clearAccess("登录状态有变化，请重新登录。", expired);
     }
+    void checkBusinessDay?.();
   } catch { /* 网络暂时中断时，保留当前工作。 */ }
 }
 document.addEventListener("visibilitychange", checkSession);
 sessionEvents?.addEventListener("message", () => void checkSession());
 
 window.addEventListener("beforeunload", (event) => {
-  if (state.meta && (savingRows || hasEntryDraft() || hasConfigDraft())) {
+  if (interruptedDraft || (state.meta && (savingRows || hasEntryDraft() || hasConfigDraft()))) {
     event.preventDefault();
     event.returnValue = true;
   }
@@ -385,6 +448,10 @@ async function afterLogin(session: SessionData) {
   const wasActive = !!state.meta && currentSession?.user?.id === session.user.id;
   releaseAccounts?.();
   currentSession = session;
+  if (interruptedDraft && (interruptedDraft.owner !== session.user.id ||
+      interruptedDraft.revision !== session.user.revision || session.user.must_change || !allowedTab("entry"))) {
+    discardInterruptedDraft();
+  }
   releaseAccounts = mountAccounts(session, api, async next => {
     sessionEvents?.postMessage("changed");
     try {
@@ -399,6 +466,15 @@ async function afterLogin(session: SessionData) {
   const meta = await api<MetaData>("/api/meta");
   if (currentSession !== session) return;
   state.meta = meta;
+  const resume = interruptedDraft && interruptedDraft.deadline > Date.now() ? interruptedDraft : undefined;
+  discardInterruptedDraft();
+  if (resume) {
+    state.entry = resume.entry;
+    suspendedDraft = resume.suspended;
+    for (const batch of [state.entry, suspendedDraft]) {
+      if (batch && !batch.editingId && !chosenEntryDates.has(batch) && batch.rows.every(rowIsEmpty)) batch.date = meta.today;
+    }
+  }
   if (!state.entry.date) state.entry.date = state.meta.today;
   for (const tab of TABS) requiredElement('[data-tab="' + tab + '"]').hidden = !allowedTab(tab);
   requiredElement("#login").classList.add("hidden");
@@ -406,7 +482,100 @@ async function afterLogin(session: SessionData) {
   const label = requiredElement<HTMLTimeElement>("#today-label");
   label.dateTime = state.meta.today;
   label.textContent = formatDateZh(state.meta.today).replace(/ /g, "").replace("·", " ");
-  switchTab(tabFromHash());
+  watchBusinessDay(meta);
+  switchTab(resume ? "entry" : tabFromHash());
+  if (resume) toast(state.entry.pending ? "已恢复原批次，请核对保存结果" : "已恢复未保存的录入，请核对日期和金额");
+}
+
+// 仅在业务日跨日时请求一次元数据。设备时钟用于估计经过的时间，日期以服务器为准。
+function watchBusinessDay(meta: MetaData) {
+  window.clearTimeout(businessDayTimer);
+  let format: Intl.DateTimeFormat;
+  try { format = new Intl.DateTimeFormat("en", { timeZone: meta.timeZone }); }
+  catch { format = new Intl.DateTimeFormat("en"); }
+  let offset = (meta.serverTime ?? Date.now()) - Date.now();
+  let day = format.format(Date.now() + offset);
+  let serverDay = meta.today;
+  let pending = false;
+  let retryAfter = 0;
+  checkBusinessDay = async () => {
+    if (document.hidden || pending || state.meta !== meta || performance.now() < retryAfter) return;
+    if (day === format.format(Date.now() + offset) && serverDay === meta.today) return;
+    pending = true;
+    try {
+      const next = await api<MetaData>("/api/meta");
+      if (state.meta !== meta) return;
+      if (next.today < meta.today) {
+        retryAfter = performance.now() + 30_000;
+        return;
+      }
+      offset = (next.serverTime ?? Date.now()) - Date.now();
+      day = format.format(Date.now() + offset);
+      serverDay = next.today;
+      updateBusinessDay(next.today, next.lunar);
+    } catch {
+      retryAfter = performance.now() + 30_000;
+    } finally {
+      pending = false;
+    }
+  };
+  function tick() {
+    if (state.meta !== meta) return;
+    void checkBusinessDay?.();
+    businessDayTimer = window.setTimeout(tick, 60_000 - (Date.now() + offset) % 60_000);
+  }
+  tick();
+}
+
+function showEntryDateStatus(input: HTMLInputElement, today: string) {
+  const pill = input.closest(".date-pill");
+  const off = Boolean(input.value) && input.value !== today;
+  pill?.classList.toggle("is-off", off);
+  pill?.setAttribute("title", off ? "不是今天，注意别记到别的日期" : "记录日期");
+}
+
+function updateBusinessDay(today: string, lunar?: MetaData["lunar"]) {
+  const meta = state.meta;
+  if (!meta || !dateIsValid(today) || today < meta.today) return;
+  const label = requiredElement<HTMLTimeElement>("#today-label");
+  const prior = label.dateTime;
+  if (prior === today && (lunar === undefined || meta.lunar?.start === lunar?.start)) return;
+  meta.today = today;
+  if (lunar !== undefined) meta.lunar = lunar;
+  label.dateTime = today;
+  label.textContent = formatDateZh(today).replace(/ /g, "").replace("·", " ");
+
+  const input = $<HTMLInputElement>("#entry-date");
+  for (const batch of [state.entry, suspendedDraft]) {
+    if (!batch || batch.editingId || batch.date !== prior || chosenEntryDates.has(batch)) continue;
+    if (batch === state.entry && input && (input.value !== prior || input.validity.badInput)) continue;
+    if (batch.rows.every(rowIsEmpty)) {
+      batch.date = today;
+      if (batch === state.entry && input) input.value = today;
+    }
+  }
+  if (input) showEntryDateStatus(input, today);
+  const dialog = requiredElement("#save-dialog");
+  if (!dialog.classList.contains("hidden")) {
+    const off = state.entry.date !== today;
+    requiredElement("#save-dialog-tag").textContent = off ? "不是今天，确认一下" : "今天";
+    dialog.querySelector(".dialog-date")?.classList.toggle("is-off", off);
+  }
+
+  // 只推进已应用的快捷日期，保留查询表单里尚未提交的条件。
+  if (!state.boardInitialized) return;
+  const from = $<HTMLInputElement>("#f-from");
+  const to = $<HTMLInputElement>("#f-to");
+  const follow = from && to && from.value === state.filters.from && to.value === state.filters.to &&
+    from.validity.valid && to.validity.valid;
+  for (const filters of [state.filters, editOrigin?.filters]) {
+    if (filters?.quick) applyQuick(filters.quick, filters);
+  }
+  if (follow) {
+    from.value = state.filters.from;
+    to.value = state.filters.to;
+  }
+  if (state.tab === "board") void loadDashboard();
 }
 
 /* ---------------------------------------------------------------- 标签页 */
@@ -457,6 +626,7 @@ function syncPageHeading() {
 }
 
 function switchTab(key: string, { syncHash = true } = {}) {
+  void checkBusinessDay?.();
   let tab = TABS.find((item) => item === key) ?? "board";
   if (!allowedTab(tab)) {
     tab = "board";
@@ -558,6 +728,12 @@ function renderEntry(restoreScroll?: number) {
   requiredElement("#view-entry").innerHTML = `
     <div class="stack">
       <div class="card entry-composer">
+        <div id="save-recovery" class="save-notice" role="alert" hidden>
+          <div><b>还没有收到这批记录的保存结果</b>
+            <p>可以按原内容重试。若这批已保存，系统会返回原记录编号，不会重复记账。</p>
+          </div>
+          <button type="button" class="btn btn-sm" id="release-batch">已核对，恢复编辑</button>
+        </div>
         <div class="entry-bar">
           <div class="entry-tools">
             <div class="segmented" id="scope-switch" aria-label="新增行默认表" ${editing ? "hidden" : ""}>
@@ -582,6 +758,10 @@ function renderEntry(restoreScroll?: number) {
 
         <div class="entry-fields">
           <div id="rows-wrap"></div>
+          ${editing ? `<div class="save-notice" id="volume-advice" role="status" hidden>
+            <span></span>
+            <button type="button" class="btn btn-sm" id="volume-recalculate">按新备注重算方量</button>
+          </div>` : ""}
           <div class="entry-foot">
             ${editing ? '<button class="btn btn-sm" type="button" id="cancel-edit">取消编辑</button>'
               : '<button class="btn btn-sm" type="button" id="add-row">＋ 添加一行</button>'}
@@ -607,7 +787,8 @@ function renderEntry(restoreScroll?: number) {
   `;
 
   renderRows();
-  if (!savingRows) scheduleAmounts(0);
+  syncSubmission();
+  if (!savingRows && !state.entry.pending) scheduleAmounts(0);
   if (!editing) {
     const draft = state.entry;
     void refreshRecent().then(() => {
@@ -740,7 +921,21 @@ function findRow(uid: string | undefined) {
   return state.entry.rows.find((row) => row.uid === uid);
 }
 
+function keptVolumeMessage() {
+  const { original, rows } = state.entry;
+  const row = rows[0];
+  if (!original || !row || row.scope !== "mixer" || original.scope !== "mixer" || !row.volume.trim() ||
+      Number(row.volume) !== original.volume || row.remark.trim() === original.remark.trim()) return "";
+  return `备注已改，仍沿用原来的 ${fmt(original.volume, 3)} 方。${row.amount_override.trim() ? "手填金额也会保留。" : ""}`;
+}
+
 function updateAmountCells() {
+  const advice = $("#volume-advice");
+  if (advice) {
+    const message = keptVolumeMessage();
+    advice.hidden = !message || !!state.entry.pending;
+    requiredElement("span", advice).textContent = message;
+  }
   for (const row of state.entry.rows) {
     const auto = $(`[data-auto="${row.uid}"]`);
     if (auto) {
@@ -757,34 +952,46 @@ function updateAmountCells() {
   }
 }
 
+function effectiveValues(row: EntryRow) {
+  const volume = row.volume.trim() ? Number(row.volume) : row.autoVolume;
+  const amount = row.amount_override.trim() ? Number(row.amount_override) : row.autoError ? null : row.auto;
+  return { volume, amount };
+}
+
 function sumRows(rows: EntryRow[]) {
   let volume = 0;
   let amount = 0;
+  let unresolved = 0;
   for (const row of rows) {
-    const raw = String(row.volume).trim();
-    const value = raw === "" ? Number(row.autoVolume) : Number(raw);
-    if (Number.isFinite(value)) volume += value;
-    const override = String(row.amount_override).trim();
-    const effective = override === "" ? row.auto : Number(override);
-    if (Number.isFinite(Number(effective))) amount += Number(effective);
+    const effective = effectiveValues(row);
+    if (effective.volume == null || !Number.isFinite(effective.volume) || effective.volume <= 0 ||
+        effective.amount == null || !Number.isFinite(effective.amount) || effective.amount < 0) {
+      unresolved++;
+      continue;
+    }
+    volume += effective.volume;
+    amount += effective.amount;
   }
-  return { count: rows.length, volume, amount };
+  return { count: rows.length, volume, amount, unresolved };
 }
 
 function updateTotals() {
   const rows = state.entry.rows.filter((row) => !rowIsEmpty(row));
-  const { count, volume, amount } = sumRows(rows);
+  const { count, volume, amount, unresolved } = sumRows(rows);
 
   const node = $("#entry-totals");
   if (node) {
-    node.innerHTML = count
-      ? `合计 <b>${count}</b> 条 · <b>${fmt(volume, 3)}</b> 方 · <b>${fmt(amount, 4)}</b> 元`
+    const subtotal = count > unresolved
+      ? `${unresolved ? "已核价" : "合计"} <b>${count - unresolved}</b> 条 · <b>${fmt(volume, 3)}</b> 方 · <b>${fmt(amount, 4)}</b> 元`
       : "";
+    node.innerHTML = subtotal + (unresolved
+      ? ` <span class="badge badge-warn">${unresolved} 条待核对</span>` : "");
   }
 
   const button = $<HTMLButtonElement>("#save-rows");
   if (button && !button.disabled) {
-    button.textContent = state.entry.editingId ? "保存修改" : rows.length > 1 ? `保存 ${rows.length} 条` : "保存";
+    button.textContent = state.entry.pending ? "核对并重试" :
+      state.entry.editingId ? "保存修改" : rows.length > 1 ? `保存 ${rows.length} 条` : "保存";
   }
 }
 
@@ -795,8 +1002,78 @@ function formatDateZh(value: string) {
   return `${year} 年 ${month} 月 ${day} 日 · 周${weekday}`;
 }
 
+function batchLine(row: EntryRow, date: string): BatchLine {
+  const { volume, amount } = effectiveValues(row);
+  if (volume === null || amount === null) throw new Error("请先完成核价");
+  return {
+    scope: row.scope, entry_date: date,
+    customer_name: row.customer_name.trim(), truck_model: row.truck_model.trim(), remark: row.remark.trim(),
+    ...(row.id ? { id: row.id, expected_record: state.entry.original } : {}),
+    ...(row.volume.trim() ? { volume } : {}),
+    ...(row.amount_override.trim() ? { amount_override: amount } : {}),
+    expected_volume: volume, expected_amount: amount,
+  };
+}
+
+function requestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+}
+
+function syncSubmission() {
+  const locked = Boolean(state.entry.pending);
+  requiredElement("#save-recovery").hidden = !locked;
+  if ($("#volume-advice")) updateAmountCells();
+  for (const node of $$("#view-entry .entry-bar, #rows-wrap, #add-row, #clear-rows, #cancel-edit")) {
+    node.inert = locked;
+    if (node instanceof HTMLButtonElement) node.disabled = locked;
+  }
+  updateTotals();
+}
+
+function matchKey(row: BatchLine | DecoratedRecord) {
+  return JSON.stringify([row.entry_date, row.scope, row.customer_name.trim(), row.truck_model.trim(),
+    "expected_volume" in row ? row.expected_volume : row.volume, row.remark.trim().replaceAll("\r\n", "\n")]);
+}
+
+// 同一客户同日可能确实有两车，匹配结果只做提醒。即使金额不同也显示原单。
+async function checkForDuplicates(rows: BatchLine[]) {
+  const warnings: string[] = [];
+  const previous = new Map<string, number>();
+  const existing = new Map<string, DecoratedRecord[]>();
+  const date = rows[0].entry_date;
+  let incomplete = false;
+  try {
+    const data = await api<RecordsData>(`/api/records?scope=all&from=${date}&to=${date}&limit=20000`, {
+      signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(6000) : undefined,
+    });
+    incomplete = data.rows.length >= 20000;
+    for (const item of data.rows) {
+      const key = matchKey(item);
+      const group = existing.get(key) ?? [];
+      group.push(item);
+      existing.set(key, group);
+    }
+  } catch {
+    incomplete = true;
+  }
+  rows.forEach((row, index) => {
+    const key = matchKey(row);
+    const match = existing.get(key)?.filter(item => item.id !== row.id) ?? [];
+    const notes: string[] = [];
+    if (match.length) {
+      const detail = match.slice(0, 2).map(item => `#${item.id}（${fmt(item.amount, 4)} 元）`).join("、");
+      notes.push(`账本已有 ${detail}${match.length > 2 ? " 等 " + match.length + " 条" : ""}`);
+    }
+    if (previous.has(key)) notes.push(`与本批第 ${previous.get(key)} 条的客户、车型、方量和备注相同`);
+    else previous.set(key, index + 1);
+    warnings.push(notes.join("，"));
+  });
+  return { warnings, incomplete };
+}
+
 /** 入库前最后一步：把日期摆到最显眼的位置，点「确认录入」才真的写 */
-function confirmSave(summary: { date: string; count: number; volume: number; amount: number; editing: boolean }) {
+function confirmSave(summary: { date: string; count: number; volume: number; amount: number; editing: boolean },
+  rows: BatchLine[], check: { warnings: string[]; incomplete: boolean } | null) {
   const dialog = requiredElement("#save-dialog");
   const today = state.meta?.today || "";
   const isToday = summary.date === today;
@@ -813,13 +1090,45 @@ function confirmSave(summary: { date: string; count: number; volume: number; amo
 
   const ok = requiredElement<HTMLButtonElement>("#save-dialog-ok");
   const cancel = requiredElement<HTMLButtonElement>("#save-dialog-cancel");
-  ok.textContent = summary.editing ? "确认保存" : `确认录入 ${summary.count} 条`;
+  const list = requiredElement("#save-dialog-list");
+  const notice = requiredElement("#save-dialog-notice");
+  const notices: string[] = [];
+  const duplicates = check?.warnings.filter(Boolean).length || 0;
+  if (!check) notices.push("重试原批次。若已经保存，系统只返回原来的记录编号。");
+  if (check && keptVolumeMessage()) notices.push(keptVolumeMessage() + "如需重算，请返回修改。");
+  if (duplicates) notices.push(`有 ${duplicates} 条疑似重复。若确实是不同车次，可以继续保存。`);
+  if (check?.incomplete) notices.push("未能完整核对当天记录，保存前请检查是否重复。");
+  notice.textContent = notices.join(" ");
+  notice.hidden = !notices.length;
+  list.innerHTML = rows.map((row, index) => {
+    const warning = check?.warnings[index];
+    const vehicle = [scopeDef(row.scope).label, row.truck_model].filter(Boolean).join(" · ");
+    return `<li class="save-line${warning ? " has-match" : ""}">
+      <span class="save-index">${index + 1}</span>
+      <div><strong>${esc(row.customer_name)}</strong>
+        <div class="save-vehicle">${esc(vehicle)}</div>
+      </div>
+      <div class="save-values">
+        <b>${fmt(row.expected_amount, 4)} 元</b>
+        <span>${fmt(row.expected_volume, 3)} 方${row.amount_override !== undefined ? " · 手填金额" : ""}</span>
+      </div>
+      ${row.remark ? `<div class="save-remark">${esc(row.remark)}</div>` : ""}
+      ${warning ? `<div class="save-match">${esc(warning)}</div>` : ""}
+    </li>`;
+  }).join("");
+  ok.textContent = !check ? "确认重试" : duplicates ? "核对后仍要保存" :
+    summary.editing ? "确认保存" : `确认录入 ${summary.count} 条`;
+  cancel.textContent = check ? "返回修改" : "暂不重试";
   dialog.classList.remove("hidden");
-  ok.focus();
+  list.scrollTop = 0;
+  (notices.length ? cancel : ok).focus();
 
   return new Promise<boolean>((resolve) => {
     const finish = (value: boolean) => {
       dialog.classList.add("hidden");
+      list.replaceChildren();
+      notice.textContent = "";
+      notice.hidden = true;
       ok.removeEventListener("click", onOk);
       cancel.removeEventListener("click", onCancel);
       dialog.removeEventListener("click", onBackdrop);
@@ -839,7 +1148,9 @@ function confirmSave(summary: { date: string; count: number; volume: number; amo
       }
       if (event.key === "Tab") {
         event.preventDefault();
-        (document.activeElement === ok ? cancel : ok).focus();
+        const order = [list, cancel, ok];
+        const position = order.findIndex(item => item === document.activeElement);
+        order[(position + (event.shiftKey ? 2 : 1)) % 3].focus();
       }
     };
     ok.addEventListener("click", onOk);
@@ -852,10 +1163,21 @@ function confirmSave(summary: { date: string; count: number; volume: number; amo
 let amountTimer: number | undefined;
 let amountToken = 0;
 
+function quoteInput(row: EntryRow) {
+  return JSON.stringify([state.entry.date, row.scope, row.customer_name, row.truck_model, row.volume, row.remark]);
+}
+
 function scheduleAmounts(delay = 320) {
   window.clearTimeout(amountTimer);
-  if (savingRows) return;
+  if (savingRows || state.entry.pending) return;
   ++amountToken;
+  for (const row of state.entry.rows) {
+    if (row.quoteInput === quoteInput(row)) continue;
+    row.auto = row.autoVolume = null;
+    row.autoError = row.autoDetail = "";
+  }
+  updateAmountCells();
+  updateTotals();
   amountTimer = window.setTimeout(() => void computeAmounts(), delay);
 }
 
@@ -880,11 +1202,16 @@ async function computeAmounts() {
         truck_model: row.truck_model, remark: row.remark, volume: row.volume,
       }));
       type Quote = { volume: number | null; amount: number | null; error: string; detail?: string; missing?: boolean };
-      const result = await api<{ rows: Quote[] }>("/api/pricing/quote", { method: "POST", body: { rows: payload } });
+      const result = await api<{ rows: Quote[]; today?: string }>("/api/pricing/quote", { method: "POST", body: { rows: payload } });
       if (token !== amountToken) return;
+      if (result.today && result.today > meta.today) {
+        updateBusinessDay(result.today);
+        void checkBusinessDay?.();
+      }
       if (result.rows.length !== rows.length) throw new Error("试算结果不完整，请重试");
       rows.forEach((row, i) => {
         const q = result.rows[i];
+        row.quoteInput = quoteInput(row);
         row.auto = q.amount;
         row.autoVolume = q.volume;
         row.autoError = q.error || (q.missing ? "未匹配到单价，请补充单价或手填金额" : "");
@@ -938,6 +1265,9 @@ function dateIsValid(value: string) {
 function entryRowChecks(row: EntryRow, date: string) {
   const problems: string[] = [];
   const scope = scopeDef(row.scope);
+  if (Array.from(row.customer_name.trim()).length > 128) problems.push("客户名称最多 128 个字符");
+  if (Array.from(row.truck_model.trim()).length > 64) problems.push("车型最多 64 个字符");
+  if (Array.from(row.remark.trim()).length > 1000) problems.push("备注最多 1000 个字符");
 
   if (!dateIsValid(date)) problems.push("日期不对（应形如 2026-11-18）");
 
@@ -957,13 +1287,15 @@ function entryRowChecks(row: EntryRow, date: string) {
   } else {
     const volume = Number(volumeText);
     if (!Number.isFinite(volume) || volume <= 0) problems.push("方量要大于 0");
+    else if (volume > 999_999_999.999) problems.push("方量不能超过 999999999.999");
     else if (Number(volume.toFixed(3)) !== volume) problems.push("方量最多填写三位小数");
   }
 
   const override = String(row.amount_override).trim();
   if (override !== "") {
     const amount = Number(override);
-    if (!Number.isFinite(amount) || amount < 0) problems.push("手填金额要是不小于 0 的数字");
+    if (!Number.isFinite(amount) || amount < 0) problems.push("手填金额不能小于 0");
+    else if (amount > 9_999_999_999.99) problems.push("手填金额不能超过 9999999999.99 元");
     else if (Number(amount.toFixed(2)) !== amount) problems.push("手填金额最多填写两位小数");
   } else if (row.autoError || row.auto === null || !Number.isFinite(row.auto)) {
     if (!problems.includes(row.autoError)) problems.push(row.autoError || "金额算不出来，先检查公式和单价");
@@ -1012,6 +1344,8 @@ async function saveRows() {
   }
   const rows = state.entry.rows.filter((row) => !rowIsEmpty(row));
   const editingId = entry.editingId;
+  const retry = entry.pending;
+  if (rows.length > 200) return toast("每次最多保存 200 条，请分批录入", true);
   if (editingId ? rows.length !== 1 || rows[0].id !== editingId : rows.some((row) => row.id)) {
     return toast("编辑记录与新增草稿不能一起保存，请检查", true);
   }
@@ -1029,7 +1363,8 @@ async function saveRows() {
 
   try {
     // 先把方量 / 金额算完，检查时用的才是最新的数字
-    if (!(await computeAmounts()) || entry !== state.entry || !state.meta || state.tab !== "entry") return;
+    if (!retry && !(await computeAmounts())) return;
+    if (entry !== state.entry || !state.meta || state.tab !== "entry") return;
 
     const date = entry.date;
     const problems: { index: number; error: string }[] = [];
@@ -1044,11 +1379,14 @@ async function saveRows() {
       return;
     }
 
-    // 检查都过了，再把日期摆出来让人确认一眼
-    const confirmed = await confirmSave({ ...sumRows(rows), date, editing: Boolean(editingId) });
+    // 重试时必须发送上次确认的整批原文，不能因调价或切页重新组装。
+    const batch = retry ?? { request_id: requestId(), rows: rows.map(row => batchLine(row, date)) };
+    const check = retry ? null : await checkForDuplicates(batch.rows);
+    if (entry !== state.entry || !state.meta || state.tab !== "entry") return;
+    const confirmed = await confirmSave({ ...sumRows(rows), date, editing: Boolean(editingId) }, batch.rows, check);
     if (entry !== state.entry || !state.meta || state.tab !== "entry") return;
     if (!confirmed) {
-      toast("已取消，没有写入");
+      toast(retry ? "已取消重试，上次保存结果仍待核对" : "已取消，没有写入");
       return;
     }
 
@@ -1056,23 +1394,14 @@ async function saveRows() {
       button.disabled = true;
       button.textContent = editingId ? "保存中…" : `保存 ${rows.length} 条…`;
     }
-    const payload = rows.map((row) => {
-      const item: Record<string, unknown> = {
-        scope: row.scope,
-        entry_date: date,
-        customer_name: row.customer_name.trim(),
-        truck_model: row.truck_model.trim(),
-        remark: row.remark.trim(),
-      };
-      item.expected_volume = String(row.volume).trim() ? Number(row.volume) : row.autoVolume;
-      item.expected_amount = String(row.amount_override).trim() ? Number(row.amount_override) : row.auto;
-      if (row.id) item.id = row.id;
-      if (String(row.volume).trim() !== "") item.volume = Number(row.volume);
-      if (String(row.amount_override).trim() !== "") item.amount_override = Number(row.amount_override);
-      return item;
+    entry.pending = batch;
+    const result = await api<{ saved: number; ids: number[]; replayed?: boolean }>("/api/records/batch", {
+      method: "POST", body: batch,
+      signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(30000) : undefined,
     });
-
-    const result = await api<{ saved: number }>("/api/records/batch", { method: "POST", body: { rows: payload } });
+    if (result?.saved !== rows.length || !Array.isArray(result.ids) || result.ids.length !== rows.length ||
+        result.ids.some(id => !Number.isSafeInteger(id) || id < 1)) throw new Error("保存回执不完整");
+    delete entry.pending;
     if (entry !== state.entry || !state.meta) return;
     for (const row of rows) void rememberDicts(row);
 
@@ -1085,7 +1414,7 @@ async function saveRows() {
       renderEntry();
     }
     toast(
-      editingId
+      result.replayed ? `已确认上次保存成功，未重复写入 · #${result.ids[0]}${rows.length > 1 ? " 等 " + rows.length + " 条" : ""}` : editingId
         ? `已保存修改 #${editingId}`
         : `已录入 ${result?.saved ?? rows.length} 条${date !== meta.today ? ` · 日期 ${date}` : ""}`,
     );
@@ -1093,7 +1422,16 @@ async function saveRows() {
     if (entry !== state.entry || !state.meta) return;
     const data = error instanceof ApiError ? (error.data as { problems?: { index: number; error: string }[] }) : null;
     const found = Array.isArray(data?.problems) ? data.problems : [];
-    if (found.length) {
+    // 网关的 4xx 也可能发生在上次已写入之后，只有账本明确拒绝才释放提交编号。
+    if (error instanceof ApiError && error.code &&
+        ["batch_invalid", "record_changed", "missing_record", "invalid_request_id"].includes(error.code)) {
+      delete entry.pending;
+    }
+    if (entry.pending) {
+      toast(error instanceof ApiError && error.code === "request_id_conflict"
+        ? "此编号已有不同内容的回执，请先在看板核对原记录"
+        : "保存结果待核对，请用原批次重试", true);
+    } else if (found.length) {
       markRowProblems(found, rows);
       toast(`第 ${found[0].index + 1} 行没通过：${found[0].error}（这一批都没入库）`, true);
     } else {
@@ -1107,14 +1445,22 @@ async function saveRows() {
     if (button?.isConnected) {
       button.disabled = false;
       button.textContent = label;
-      updateTotals();
+      syncSubmission();
     }
   }
+}
+
+function originalValues(record: DecoratedRecord): RecordInput {
+  return {
+    scope: record.scope, entry_date: record.entry_date, customer_name: record.customer_name,
+    truck_model: record.truck_model, volume: record.volume, remark: record.remark, amount_override: record.amount_override,
+  };
 }
 
 function loadRecordIntoEntry(record: DecoratedRecord) {
   const meta = state.meta;
   if (!meta) return;
+  if (state.entry.pending) return toast("请先在录入页核对上次保存结果", true);
   if (savingRows) return toast("正在保存，请稍候", true);
   if (state.entry.editingId) {
     switchTab("entry");
@@ -1127,6 +1473,7 @@ function loadRecordIntoEntry(record: DecoratedRecord) {
     scope: record.scope,
     date: record.entry_date || "",
     editingId: record.id,
+    original: originalValues(record),
     rows: [makeRow({
       id: record.id,
       scope: record.scope,
@@ -1228,10 +1575,14 @@ async function deleteRecord(id: number, after: () => Promise<void>) {
     row.volume == null ? "未填方量" : `${fmt(row.volume, 3)} 方`, `${fmt(row.amount, 4)} 元`].filter(Boolean).join(" · ");
   if (!window.confirm(`确定删除记录 #${id}？\n${summary}\n${row.remark || ""}\n删除后不可恢复。`)) return;
   try {
-    await api(`/api/records/${id}`, { method: "DELETE" });
+    await api(`/api/records/${id}`, { method: "DELETE", body: { expected_record: originalValues(row) } });
     toast("已删除");
     await after();
   } catch (error) {
+    if (error instanceof ApiError && error.code === "record_changed") {
+      await after();
+      return toast(`记录 #${id} 已被修改，未删除。请核对最新内容。`, true);
+    }
     toast(errorMessage(error), true);
   }
 }
@@ -1422,6 +1773,23 @@ const viewEntry = requiredElement("#view-entry");
 
 viewEntry.addEventListener("click", async (event) => {
   if (savingRows) return;
+  if (closest(event.target, "#release-batch") && state.entry.pending) {
+    if (!window.confirm("请先在看板核对。恢复编辑后，再次保存将作为新请求提交，可能重复入账。确定继续？")) return;
+    delete state.entry.pending;
+    syncSubmission();
+    scheduleAmounts(0);
+    return;
+  }
+  if (state.entry.pending && !closest(event.target, "#save-rows, #refresh-recent")) {
+    return toast("请先核对上次保存结果", true);
+  }
+  if (closest(event.target, "#volume-recalculate") && keptVolumeMessage()) {
+    const input = requiredElement<HTMLInputElement>('#rows-wrap input[data-field="volume"]');
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+    return;
+  }
   const scopeButton = closest(event.target, "#scope-switch button");
   if (scopeButton && !state.entry.editingId) {
     const scope = scopeButton.dataset.scope;
@@ -1485,7 +1853,7 @@ function applyRowInput(row: EntryRow, field: string | undefined, value: string) 
 }
 
 viewEntry.addEventListener("input", (event) => {
-  if (savingRows) return;
+  if (savingRows || state.entry.pending) return;
   const input = closest<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(event.target, "[data-uid]");
   if (!input) return;
   if (input instanceof HTMLTextAreaElement) fitRemark(input);
@@ -1505,15 +1873,12 @@ viewEntry.addEventListener("input", (event) => {
 });
 
 viewEntry.addEventListener("change", (event) => {
-  if (savingRows) return;
+  if (savingRows || state.entry.pending) return;
   const dateInput = closest<HTMLInputElement>(event.target, "#entry-date");
   if (dateInput) {
     state.entry.date = dateInput.value;
-    // 手改日期也立刻给提示：不是今天就标琥珀色
-    const pill = dateInput.closest(".date-pill");
-    const off = Boolean(dateInput.value) && dateInput.value !== state.meta!.today;
-    pill?.classList.toggle("is-off", off);
-    pill?.setAttribute("title", off ? "不是今天，注意别记到别的日期" : "记录日期");
+    chosenEntryDates.add(state.entry);
+    showEntryDateStatus(dateInput, state.meta!.today);
     scheduleAmounts(0);
     return;
   }
@@ -1557,12 +1922,12 @@ function lunarStartDate() {
   return state.meta?.lunar?.start || "";
 }
 
-function applyQuick(quick: string) {
+function applyQuick(quick: string, filters = state.filters) {
   const today = state.meta?.today;
   if (!today) return;
   const set = (from: string, to: string) => {
-    state.filters.from = from;
-    state.filters.to = to;
+    filters.from = from;
+    filters.to = to;
   };
 
   if (quick === "lunarYear") set(lunarStartDate() || `${today.slice(0, 4)}-01-01`, today);
@@ -1579,7 +1944,7 @@ function applyQuick(quick: string) {
     set(ymd(first), ymd(last));
   } else set("", "");
 
-  state.filters.quick = quick;
+  filters.quick = quick;
 }
 
 function renderBoard() {
@@ -1769,14 +2134,15 @@ function renderBoardBody() {
 
   const notices = [];
   if (!data.priceConfigured) {
-    notices.push("今日公式用到了「单价」，但对应价格表中没有正数价格。请到配置 → 计价规则核对单价和版本。");
+    notices.push("今日规则引用了没有正数价格的单价表，请核对是否符合预期。");
   }
   if (kpi.missingPrices > 0) {
-    notices.push(`有 ${kpi.missingPrices} 条记录没有匹配到单价（已按 0 计算）。`);
+    notices.push(`${kpi.missingPrices} 条缺单价。公式用 0 代入缺失的单价，仍可能算出保底金额。`);
   }
   if (kpi.amountErrors > 0) {
-    notices.push(`有 ${kpi.amountErrors} 条记录的金额公式计算失败，请检查公式或数据。`);
+    notices.push(`${kpi.amountErrors} 条金额公式计算失败，请核对后再结算。`);
   }
+  const issues = data.rows.filter(row => row.amount_source !== "manual" && (row.price_missing || row.amount_error));
 
   // 数据健康用背景色表达：红=公式有错，黄=缺单价，正常则用默认底色
   const health = kpi.amountErrors > 0 ? "bad" : kpi.missingPrices > 0 ? "warn" : "";
@@ -1784,9 +2150,16 @@ function renderBoardBody() {
   document.body.classList.toggle("health-warn", health === "warn");
 
   requiredElement("#board-body").innerHTML = `
-    ${notices.length ? `<div class="notice" role="status"><div class="notice-body">
+    ${notices.length ? `<div class="notice board-pricing-alert"><div class="notice-body" role="status">
       ${notices.map((text) => `<div>${esc(text)}</div>`).join("")}
-    </div></div>` : ""}
+    </div>
+    ${issues.length ? `<div class="price-review-controls">
+      <select id="price-review" aria-label="定位待核价记录">
+        <option value="" disabled selected>待核价 · ${issues.length} 条</option>
+        ${issues.map(row => `<option value="${row.id}">${esc(row.entry_date || "未填日期")} · ${esc(row.customer_name)} · #${row.id} · ${row.amount_error ? "公式错误" : "缺单价"}</option>`).join("")}
+      </select>
+      <button type="button" class="btn btn-sm" id="price-locate">定位首条</button>
+    </div>` : ""}</div>` : ""}
 
     <div class="card card-tight board-daily">
       <div class="card-head">
@@ -1982,9 +2355,18 @@ function dayGroups(rows: DecoratedRecord[]) {
   return [...groups.keys()].sort().reverse().map((key) => groups.get(key)!);
 }
 
+function resetPriceReview() {
+  const review = $<HTMLSelectElement>("#price-review");
+  if (review) {
+    review.selectedIndex = 0;
+    requiredElement("#price-locate").textContent = review.options.length === 2 ? "定位记录" : "定位首条";
+  }
+}
+
 function renderDetailTable() {
   const data = state.dashboard;
   if (!data) return;
+  resetPriceReview();
   const days = dayGroups(data.rows || []);
   const totalPages = Math.max(1, days.length);
   if (state.page > totalPages) state.page = totalPages;
@@ -2139,11 +2521,31 @@ function jumpToDay(key: string) {
   renderDetailTable();
 }
 
+function locatePriceIssue(select: HTMLSelectElement, index: number) {
+  const row = state.dashboard?.rows.find(item => String(item.id) === select.options[index]?.value);
+  if (!row || !syncBoardActions()) {
+    resetPriceReview();
+    toast("筛选条件已修改，请先查询");
+    return;
+  }
+  jumpToDay(row.entry_date || "未填日期");
+  select.selectedIndex = index;
+  const last = select.options.length - 1;
+  requiredElement("#price-locate").textContent = last === 1 ? "定位记录" : index === last ? "回到首条" : "下一条";
+  const targets = $$(`#detail-table [data-amount-id="${row.id}"]`);
+  for (const element of targets) element.closest("tr, .mob-row")?.classList.add("price-review-target");
+  const visible = targets.find(button => button.getClientRects().length) ?? targets[0];
+  visible?.focus({ preventScroll: true });
+  visible?.scrollIntoView({ block: "center", inline: "nearest" });
+}
+
 viewBoard.addEventListener("input", (event) => {
   if (closest(event.target, "#filter-form")) syncBoardActions();
 });
 
 viewBoard.addEventListener("change", (event) => {
+  const review = closest<HTMLSelectElement>(event.target, "#price-review");
+  if (review && review.selectedIndex > 0) return locatePriceIssue(review, review.selectedIndex);
   const jump = closest<HTMLSelectElement>(event.target, "#day-jump");
   if (jump) return jumpToDay(jump.value);
   if (closest(event.target, "#calendar-month")) return renderCalendar();
@@ -2158,6 +2560,10 @@ viewBoard.addEventListener("keydown", (event) => {
 });
 
 viewBoard.addEventListener("click", async (event) => {
+  if (closest(event.target, "#price-locate")) {
+    const review = requiredElement<HTMLSelectElement>("#price-review");
+    return locatePriceIssue(review, review.selectedIndex % (review.options.length - 1) + 1);
+  }
   if (closest(event.target, "#calendar-toggle")) {
     const panel = requiredElement("#board-calendar");
     if (!panel.hidden) return closeCalendar();

@@ -8,7 +8,7 @@ import type {
   DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput, PricingVersion,
   RecordFilters, RecordInput, Scope, UnitPrice,
 } from "../shared/types.js";
-import type { LedgerStore, BatchRecordItem } from "./ledger-store.js";
+import { BatchConflictError, checkOriginal, MissingBatchRecordError, type BatchKey, type LedgerStore, type BatchRecordItem } from "./ledger-store.js";
 
 export class MemoryStore implements LedgerStore {
   private dicts: DictItem[] = [];
@@ -16,6 +16,7 @@ export class MemoryStore implements LedgerStore {
   private pricingVersions: PricingVersion[] = [];
   private formulas: Partial<Formulas> = {};
   private records: LedgerRecord[] = [];
+  private receipts = new Map<string, { hash: string; ids: number[] }>();
   private dictId = 1;
   private priceId = 1;
   private recordId = 1;
@@ -175,14 +176,34 @@ export class MemoryStore implements LedgerStore {
     return { ...row };
   }
 
-  /** 和 MysqlStore 一样：先全部检查，再一起写，出错一条都不写。 */
+  private readReceipt(key: BatchKey) {
+    const receipt = this.receipts.get(key.accountId + ":" + key.requestId);
+    if (!receipt) return null;
+    if (receipt.hash !== key.rowsHash) throw new BatchConflictError();
+    return [...receipt.ids];
+  }
+
+  async getBatchReceipt(key: BatchKey) {
+    return this.readReceipt(key);
+  }
+
   async saveRecords(items: BatchRecordItem[]) {
+    return (await this.saveRecordsOnce(items)).ids;
+  }
+
+  /** 查回执、校验和写入之间不让出执行权，和 MySQL 的同一事务保持一致。 */
+  async saveRecordsOnce(items: BatchRecordItem[], key?: BatchKey) {
+    const previous = key && this.readReceipt(key);
+    if (previous) return { ids: previous, replayed: true };
     const ids: number[] = [];
+    let nextId = this.recordId;
     for (const [index, item] of items.entries()) {
-      if (item.id !== null && item.id !== undefined && !this.records.some((row) => row.id === Number(item.id))) {
-        throw new Error(`第 ${index + 1} 行：记录 #${item.id} 已经不存在了`);
+      if (item.id != null) {
+        const current = this.records.find(row => row.id === item.id);
+        if (!current) throw new MissingBatchRecordError(`第 ${index + 1} 行：记录 #${item.id} 已经不存在了`);
+        checkOriginal(current, item.expectedRecord, index);
       }
-      ids.push(item.id ? Number(item.id) : this.recordId++);
+      ids.push(item.id ? Number(item.id) : nextId++);
     }
 
     for (const [index, item] of items.entries()) {
@@ -200,12 +221,15 @@ export class MemoryStore implements LedgerStore {
       if (existing) Object.assign(existing, patch);
       else this.records.push({ id: ids[index], ...patch });
     }
-    return ids;
+    this.recordId = nextId;
+    if (key) this.receipts.set(key.accountId + ":" + key.requestId, { hash: key.rowsHash, ids: [...ids] });
+    return { ids, replayed: false };
   }
 
-  async updateRecord(id: number, input: RecordInput) {
+  async updateRecord(id: number, input: RecordInput, expectedRecord?: unknown) {
     const row = this.records.find((entry) => entry.id === Number(id));
     if (!row) return null;
+    checkOriginal(row, expectedRecord, 0);
     Object.assign(row, {
       scope: input.scope,
       entry_date: input.entry_date || "",
@@ -218,9 +242,10 @@ export class MemoryStore implements LedgerStore {
     return { ...row };
   }
 
-  async deleteRecord(id: number) {
+  async deleteRecord(id: number, expectedRecord?: unknown) {
     const index = this.records.findIndex((entry) => entry.id === Number(id));
     if (index < 0) return false;
+    checkOriginal(this.records[index], expectedRecord, 0);
     this.records.splice(index, 1);
     return true;
   }

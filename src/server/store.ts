@@ -3,12 +3,12 @@
  * 便于用 MemoryStore 做无数据库测试。
  */
 
-import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import type {
   DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput, PriceMatch,
   PricingPlan, PricingVersion, RecordFilters, RecordInput, Scope, UnitPrice,
 } from "../shared/types.js";
-import type { LedgerStore, BatchRecordItem } from "./ledger-store.js";
+import { BatchConflictError, checkOriginal, MissingBatchRecordError, type BatchKey, type LedgerStore, type BatchRecordItem } from "./ledger-store.js";
 
 type SqlParameter = string | number | boolean | null | SqlParameter[];
 
@@ -20,8 +20,27 @@ type RecordRow = Omit<LedgerRecord, "entry_date" | "volume" | "amount_override">
 
 type PriceRow = Omit<UnitPrice, "price"> & { price: number | string };
 type PricingVersionRow = { id: number; scope: Scope; effective_from: string | Date; plan_json: string };
+type ReceiptRow = { rows_hash: string; ids_json: string | null };
+const receiptQuery = "SELECT rows_hash, ids_json FROM record_batch_receipts WHERE account_id = ? AND request_id = ?";
+
+function readReceipt(key: BatchKey, row: ReceiptRow) {
+  if (row.rows_hash !== key.rowsHash) throw new BatchConflictError();
+  const ids: unknown = row.ids_json && JSON.parse(row.ids_json);
+  if (!Array.isArray(ids) || !ids.length || !ids.every(id => Number.isSafeInteger(id) && id > 0)) {
+    throw new Error("批次回执无效");
+  }
+  return ids as number[];
+}
 
 const PRICE_CACHE_TTL_MS = 5000;
+
+async function lockRecord(connection: PoolConnection, id: number) {
+  const [[row]] = await connection.query<(RecordRow & RowDataPacket)[]>(
+    `SELECT id, scope, entry_date, truck_model, customer_name, volume, remark, amount_override
+     FROM records WHERE id = ? FOR UPDATE`, [id],
+  );
+  return row ? normalizeRecord(row) : null;
+}
 
 export class MysqlStore implements LedgerStore {
   private priceCache: Map<string, number> | null = null;
@@ -243,12 +262,48 @@ export class MysqlStore implements LedgerStore {
     return this.getRecord(result.insertId);
   }
 
-  /** 一个事务里写完这一批：中途出错全部回滚，不留下半批数据。 */
+  async getBatchReceipt(key: BatchKey) {
+    const [row] = await this.query<ReceiptRow>(receiptQuery, [key.accountId, key.requestId]);
+    return row ? readReceipt(key, row) : null;
+  }
+
   async saveRecords(items: BatchRecordItem[]) {
-    const ids: number[] = [];
+    return (await this.saveRecordsOnce(items)).ids;
+  }
+
+  private async transaction<T>(work: (connection: PoolConnection) => Promise<T>): Promise<T> {
     const connection = await this.pool.getConnection();
     try {
       await connection.beginTransaction();
+      const result = await work(connection);
+      await connection.commit();
+      return result;
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  /** 占用请求编号、写入账单和回填结果都在同一事务中，失败一起回滚。 */
+  async saveRecordsOnce(items: BatchRecordItem[], key?: BatchKey) {
+    return this.transaction(async connection => {
+      const ids: number[] = [];
+      if (key) {
+        // 并发同键请求在主键处排队。另一笔回滚时接手写入，提交时直接返回回执。
+        await connection.execute(
+          `INSERT INTO record_batch_receipts (account_id, request_id, rows_hash) VALUES (?, ?, ?)
+           ON DUPLICATE KEY UPDATE request_id = request_id`,
+          [key.accountId, key.requestId, key.rowsHash],
+        );
+        const [[receipt]] = await connection.execute<(ReceiptRow & RowDataPacket)[]>(
+          receiptQuery + " FOR UPDATE", [key.accountId, key.requestId],
+        );
+        if (receipt.ids_json !== null) {
+          return { ids: readReceipt(key, receipt), replayed: true };
+        }
+      }
       for (const [index, item] of items.entries()) {
         const { data } = item;
         const values = [
@@ -268,8 +323,9 @@ export class MysqlStore implements LedgerStore {
           );
           ids.push(result.insertId);
         } else {
-          const [existing] = await connection.query<RowDataPacket[]>("SELECT id FROM records WHERE id = ?", [item.id]);
-          if (!existing.length) throw new Error(`第 ${index + 1} 行：记录 #${item.id} 已经不存在了`);
+          const current = await lockRecord(connection, item.id);
+          if (!current) throw new MissingBatchRecordError(`第 ${index + 1} 行：记录 #${item.id} 已经不存在了`);
+          checkOriginal(current, item.expectedRecord, index);
           await connection.query(
             `UPDATE records SET scope = ?, entry_date = ?, truck_model = ?, customer_name = ?, volume = ?,
               remark = ?, amount_override = ? WHERE id = ?`,
@@ -278,37 +334,35 @@ export class MysqlStore implements LedgerStore {
           ids.push(item.id);
         }
       }
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
-    return ids;
+      if (key) {
+        const [result] = await connection.execute<ResultSetHeader>(
+          "UPDATE record_batch_receipts SET ids_json = ? WHERE account_id = ? AND request_id = ? AND ids_json IS NULL",
+          [JSON.stringify(ids), key.accountId, key.requestId],
+        );
+        if (result.affectedRows !== 1) throw new Error("批次回执写入失败");
+      }
+      return { ids, replayed: false };
+    });
   }
 
-  async updateRecord(id: number, input: RecordInput) {
-    await this.execute(
-      `UPDATE records SET scope = ?, entry_date = ?, truck_model = ?, customer_name = ?, volume = ?,
-        remark = ?, amount_override = ? WHERE id = ?`,
-      [
-        input.scope,
-        input.entry_date || null,
-        input.truck_model || "",
-        input.customer_name,
-        input.volume,
-        input.remark || "",
-        input.amount_override ?? null,
-        id,
-      ],
-    );
+  async updateRecord(id: number, input: RecordInput, expectedRecord?: unknown) {
+    try {
+      await this.saveRecords([{ id, data: input, expectedRecord }]);
+    } catch (error) {
+      if (error instanceof MissingBatchRecordError) return null;
+      throw error;
+    }
     return this.getRecord(id);
   }
 
-  async deleteRecord(id: number) {
-    const result = await this.execute("DELETE FROM records WHERE id = ?", [id]);
-    return result.affectedRows > 0;
+  async deleteRecord(id: number, expectedRecord?: unknown) {
+    return this.transaction(async connection => {
+      const current = await lockRecord(connection, id);
+      if (!current) return false;
+      checkOriginal(current, expectedRecord, 0);
+      const [result] = await connection.query<ResultSetHeader>("DELETE FROM records WHERE id = ?", [id]);
+      return result.affectedRows > 0;
+    });
   }
 
   invalidatePrices() {
@@ -389,9 +443,9 @@ export function buildRecordFilter(filter: RecordFilters = {}) {
     params.push(filter.model);
   }
   if (filter.q) {
-    const like = `%${filter.q}%`;
-    where.push("(customer_name LIKE ? OR truck_model LIKE ? OR remark LIKE ?)");
-    params.push(like, like, like);
+    // 与内存存储的 includes 一致，% 和 _ 等字符也按原文查找。
+    where.push("(LOCATE(?, customer_name) > 0 OR LOCATE(?, truck_model) > 0 OR LOCATE(?, remark) > 0)");
+    params.push(filter.q, filter.q, filter.q);
   }
 
   return { where: where.length ? `WHERE ${where.join(" AND ")}` : "", params };
