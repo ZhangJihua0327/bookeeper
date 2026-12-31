@@ -1,4 +1,5 @@
 :root {
+  --nav-bottom: 0px;
   --bg: #f4f6f8;
   --panel: #ffffff;
   --panel-2: #f8fafb;
@@ -67,7 +68,7 @@ summary:focus-visible {
 }
 
 html {
-  scroll-padding-top: 76px;
+  scroll-padding: 12px 0 calc(16px + var(--nav-bottom));
 }
 
 /* ---------------------------------------------------------------- 通用控件 */
@@ -272,28 +273,60 @@ textarea {
   color: var(--danger);
 }
 
-/* ---------------------------------------------------------------- 顶栏 */
+/* ---------------------------------------------------------------- 导航 */
 
 .app {
   min-height: 100vh;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: 186px minmax(0, 1fr);
+  align-items: start;
+}
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 12px;
+  z-index: 90;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--brand);
+  color: white;
+  transform: translateY(-150%);
+}
+
+.skip-link:focus {
+  transform: none;
+}
+
+.icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
 }
 
 .topbar {
   position: sticky;
   top: 0;
-  z-index: 20;
+  z-index: 40;
+  height: 100vh;
+  height: 100dvh;
+  overflow-y: auto;
   display: flex;
-  align-items: center;
-  gap: 18px;
-  padding: 10px 22px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: saturate(180%) blur(12px);
-  border-bottom: 1px solid var(--line);
+  flex-direction: column;
+  gap: 26px;
+  padding: 25px 14px;
+  background: var(--panel);
+  border-right: 1px solid var(--line);
 }
 
 .brand {
+  padding-left: 8px;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -320,18 +353,19 @@ textarea {
 
 .tabs {
   display: flex;
-  gap: 2px;
-  padding: 3px;
-  background: var(--panel-3);
-  border-radius: 11px;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .tab {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   border: 0;
   background: transparent;
-  padding: 7px 18px;
-  border-radius: 9px;
-  font-size: 13px;
+  padding: 12px 15px;
+  border-radius: 10px;
+  font-size: 14px;
   font-family: inherit;
   font-weight: 550;
   color: var(--muted);
@@ -341,22 +375,48 @@ textarea {
 
 .tab:hover {
   color: var(--ink);
+  background: var(--panel-2);
 }
 
 .tab.is-active {
-  background: #fff;
+  background: #e4f5f0;
   color: var(--brand-strong);
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+  font-weight: 650;
 }
 
-.topbar-actions {
-  margin-left: auto;
+.page-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 14px;
+  margin-bottom: 16px;
+  min-height: 40px;
+}
+
+#page-title {
+  font-size: 22px;
+  font-weight: 680;
+  letter-spacing: -0.4px;
+  line-height: 1.3;
+  margin: 0;
+}
+
+#page-title:focus:not(:focus-visible) { outline: none; }
+
+#go-entry, #logout-btn {
+  min-height: 38px;
+}
+
+#go-entry .icon, #logout-btn .icon {
+  width: 17px;
+  height: 17px;
+}
+
+#logout-btn {
+  padding-inline: 8px;
 }
 
 .today {
+  margin-right: auto;
   font-size: 12.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -365,11 +425,24 @@ textarea {
 /* ---------------------------------------------------------------- 布局 */
 
 .main {
-  flex: 1;
+  min-width: 0;
   width: 100%;
-  max-width: 1180px;
+  max-width: 1288px;
   margin: 0 auto;
-  padding: 22px 22px 64px;
+  padding: 18px 24px 48px;
+}
+
+.more-toggle.btn {
+  padding: 4px 7px;
+}
+
+.delete-option.btn {
+  position: fixed;
+  z-index: 58;
+  padding: 12px 16px;
+  max-width: calc(100vw - 16px);
+  box-shadow: 0 4px 24px rgba(15, 23, 42, 0.16);
+  font-size: 13px;
 }
 
 .view {
@@ -541,41 +614,6 @@ textarea {
   letter-spacing: 0;
 }
 
-.kpi-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 7px 0;
-}
-
-.kpi-row + .kpi-row {
-  border-top: 1px solid #f2f4f7;
-}
-
-.kpi-row > span {
-  font-size: 12.5px;
-  color: var(--muted);
-  white-space: nowrap;
-}
-
-.kpi-row > b {
-  font-size: clamp(18px, 1.7vw, 23px);
-  font-weight: 680;
-  letter-spacing: -0.4px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.kpi-row > b small {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-  margin-left: 3px;
-}
-
 .share-bar {
   margin-top: 6px;
   height: 5px;
@@ -690,37 +728,6 @@ body.health-bad {
 }
 
 /* ---------------------------------------------------------------- 筛选栏 */
-
-.filter-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 9px;
-  align-items: flex-end;
-}
-
-.filter-row-bottom {
-  margin-top: 10px;
-}
-
-.filter-row .field {
-  gap: 4px;
-  min-width: 116px;
-}
-
-.filter-row .field > span {
-  font-size: 11.5px;
-}
-
-.filter-row .grow {
-  flex: 1;
-  min-width: 150px;
-}
-
-.filter-row .btn-row {
-  display: flex;
-  gap: 8px;
-  margin-left: auto;
-}
 
 .quick-dates {
   display: inline-flex;
@@ -988,16 +995,6 @@ table.table {
   justify-content: flex-end;
 }
 
-.pagination {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  padding-top: 12px;
-  font-size: 12.5px;
-  color: var(--muted);
-}
-
 .day-nav {
   display: flex;
   flex-wrap: wrap;
@@ -1037,13 +1034,6 @@ table.table {
   margin: 12px 0 0;
   padding: 9px 12px;
   font-size: 13px;
-}
-
-.day-count {
-  font-size: 12px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------- 录入 */
@@ -1130,20 +1120,6 @@ table.table {
   background: #f8fdfb;
 }
 
-.photo-mark {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  flex: 0 0 auto;
-  border-radius: 11px;
-  background: #fff;
-  border: 1px solid var(--line);
-  color: var(--brand);
-  font-size: 18px;
-  font-weight: 600;
-}
-
 .photo-thumb {
   width: 54px;
   height: 54px;
@@ -1151,26 +1127,6 @@ table.table {
   object-fit: cover;
   border-radius: 10px;
   border: 1px solid var(--line);
-}
-
-.photo-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
-}
-
-.photo-text b {
-  font-size: 13.5px;
-  font-weight: 600;
-}
-
-.photo-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 0 0 auto;
 }
 
 .photo-status {
@@ -1623,13 +1579,14 @@ table.table {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  max-height: 210px;
+  max-height: clamp(210px, 39vh, 420px);
   overflow: auto;
-  padding: 2px;
+  padding: 4px;
 }
 
 .chip {
   display: inline-flex;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 4px;
   padding: 3px 5px 3px 10px;
@@ -1649,8 +1606,10 @@ table.table {
 .chip > button {
   border: 0;
   background: transparent;
-  color: #b6bfcb;
-  font-size: 13px;
+  color: var(--muted);
+  min-width: 24px;
+  min-height: 24px;
+  font-size: 16px;
   line-height: 1;
   padding: 2px 4px;
   border-radius: 999px;
@@ -1668,39 +1627,23 @@ table.table {
 }
 
 .inline-add input {
-  padding: 6px 10px;
-  font-size: 12.5px;
+  padding: 8px 10px;
+  min-width: 0;
 }
 
-.details-card {
-  padding: 0;
+#price-form .form-grid { margin-bottom: 14px; }
+
+#price-table .table td:not(.num) {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
-.details-card > summary {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 14px 18px;
-  cursor: pointer;
-  list-style: none;
-}
+#view-config .settings-nav button[aria-pressed="true"] { color: var(--brand-strong); }
 
-.details-card > summary::-webkit-details-marker {
-  display: none;
-}
-
-.details-card[open] > summary {
-  border-bottom: 1px solid var(--line);
-}
-
-.details-body {
-  padding: 16px 18px 18px;
-}
-
-.details-card .form-grid {
-  margin-bottom: 12px;
-}
+.dict-column .section-title { margin-bottom: 0; }
+.dict-column .badge { font-variant-numeric: tabular-nums; }
+.dict-column .inline-add { padding-top: 8px; border-top: 1px solid var(--line); }
+.dict-column .inline-add .btn { color: var(--brand-strong); padding-inline: 14px; }
 
 /* ---------------------------------------------------------------- 表单网格 */
 
@@ -1790,7 +1733,8 @@ table.table {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: 26px;
+  bottom: calc(20px + var(--nav-bottom));
+  width: max-content;
   transform: translate(-50%, 20px);
   z-index: 60;
   max-width: min(90vw, 460px);
@@ -1926,6 +1870,31 @@ table.table {
 
 /* ---------------------------------------------------------------- 响应式 */
 
+@media (min-width: 981px) and (max-width: 1199px) {
+  .app { grid-template-columns: 78px minmax(0, 1fr); }
+  .topbar { padding-inline: 8px; }
+  .brand { justify-content: center; padding: 0; }
+  .brand-name { display: none; }
+  .tab { flex-direction: column; gap: 4px; padding: 10px 2px; font-size: 12px; }
+}
+
+@media (max-width: 980px) {
+  .app { display: block; }
+  .topbar {
+    height: auto;
+    flex-direction: row;
+    align-items: center;
+    gap: 18px;
+    position: static;
+    padding: 8px 16px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .tabs { flex-direction: row; gap: 4px; }
+  .tab { padding: 9px 16px; gap: 6px; }
+  .main { padding: 14px 16px 40px; }
+}
+
 @media (max-width: 1020px) {
   .rule-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -1933,28 +1902,44 @@ table.table {
 }
 
 @media (max-width: 720px) {
+  :root {
+    --nav-bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+  }
   .main {
-    padding: 14px 12px 52px;
+    padding: 10px 12px calc(var(--nav-bottom) + 16px);
   }
   .topbar {
-    gap: 8px;
-    padding: 7px 12px;
+    position: fixed;
+    inset: auto 0 0;
+    height: var(--nav-bottom);
+    padding: 0 10px env(safe-area-inset-bottom, 0px);
+    border: 0;
+    border-top: 1px solid var(--line);
+    box-shadow: 0 -4px 16px rgb(15 23 42 / 4%);
   }
-  .brand-name,
-  .today {
-    display: none;
+  .brand, .today, #logout-btn span { display: none; }
+  .page-head {
+    gap: 6px;
+    margin-bottom: 10px;
   }
+  #page-title { font-size: 19px; margin-right: auto; }
+  #go-entry { padding-inline: 12px; }
+  #logout-btn { width: 40px; height: 40px; padding: 0; }
   .tabs {
     flex: 1;
+    gap: 8px;
   }
   .tab {
     flex: 1;
-    padding: 10px 4px;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 12px;
+    padding: 5px 0;
     white-space: nowrap;
   }
-  .topbar-actions {
-    margin-left: auto;
-  }
+  .tab.is-active { background: transparent; color: var(--brand); }
+  .tab.is-active .icon { stroke-width: 2.3; }
+  .tab:focus-visible { outline-offset: -2px; }
   .card {
     padding: 14px;
   }
@@ -1975,23 +1960,9 @@ table.table {
     color: var(--ink-2);
     flex-wrap: wrap;
   }
-  .kpi-row {
-    padding: 4px 0;
-    gap: 2px 5px;
-    flex-wrap: wrap;
-  }
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-  }
-  .kpi-row > b {
-    margin-left: auto;
-    font-size: 15px;
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  .is-accent .kpi-row > b {
-    font-size: 20px;
   }
   .stack { gap: 12px; }
   .dialog-card { padding: 16px; }
@@ -2109,12 +2080,6 @@ table.table {
   .photo-strip {
     flex-wrap: wrap;
   }
-  .photo-actions {
-    width: 100%;
-  }
-  .photo-actions .btn {
-    flex: 1;
-  }
   .entry-foot .totals {
     order: 5;
     width: 100%;
@@ -2124,27 +2089,24 @@ table.table {
   }
   .config-grid {
     grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
   }
+  #view-config .btn { min-height: 38px; }
+  #view-config input, #view-config select { min-width: 0; font-size: 16px; }
+  #view-config .chip > button { min-width: 30px; min-height: 30px; }
+  #view-config .chip { padding-block: 1px; }
+  #view-config .rule-card { min-width: 0; padding: 12px; }
+  #view-config .rule-card code { overflow-wrap: anywhere; }
+  #view-config .rule-head { flex-wrap: wrap; }
+  #view-config .rule-saved { white-space: normal; overflow-wrap: anywhere; }
+  #price-form .form-actions { align-items: start; flex-direction: column; }
+  #price-form button { width: 100%; }
   .form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .form-grid .span-2,
   .form-grid .span-3 {
     grid-column: span 1;
-  }
-  .filter-row .btn-row {
-    margin-left: 0;
-    width: 100%;
-  }
-  .filter-row .btn-row .btn {
-    flex: 1;
-  }
-  .filter-row .field {
-    min-width: 0;
-    flex: 1 1 96px;
-  }
-  .filter-row .field.grow {
-    flex: 1 1 100%;
   }
   .quick-dates {
     flex-wrap: wrap;

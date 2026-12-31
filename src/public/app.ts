@@ -181,9 +181,66 @@ function scopeDef(key: Scope) {
   return state.meta?.scopes.find((scope) => scope.key === key) || state.meta?.scopes[0] || { key, label: key, fields: [] };
 }
 
+function recordActions(id: number) {
+  return `<button class="btn btn-sm" type="button" data-edit="${id}">编辑</button>
+    <button type="button" class="btn btn-sm more-toggle" data-more="${id}" aria-label="记录 #${id} 的更多操作" aria-expanded="false">
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12h.1M12 12h.1M19 12h.1" stroke-width="3.5"/></svg>
+    </button>
+    <button type="button" class="btn btn-danger delete-option" data-delete="${id}" hidden>删除记录 #${id}</button>`;
+}
+
+let recordMenu: { toggle: HTMLButtonElement; action: HTMLButtonElement } | null = null;
+
+function closeRecordMenu() {
+  if (!recordMenu) return;
+  recordMenu.toggle.setAttribute("aria-expanded", "false");
+  recordMenu.action.hidden = true;
+  recordMenu = null;
+}
+
+document.addEventListener("click", (event) => {
+  const toggle = closest<HTMLButtonElement>(event.target, "[data-more]");
+  const opened = recordMenu?.toggle === toggle;
+  if (closest(event.target, "[data-delete]")) {
+    if (!recordMenu || event.target !== recordMenu.action || recordMenu.action.hidden) {
+      event.stopPropagation();
+    }
+    closeRecordMenu();
+    return;
+  }
+  closeRecordMenu();
+  if (!toggle || toggle.disabled || opened) return;
+  const action = toggle.nextElementSibling;
+  if (!(action instanceof HTMLButtonElement) || action.disabled || !action.hasAttribute("data-delete")) return;
+  recordMenu = { toggle, action };
+  toggle.setAttribute("aria-expanded", "true");
+  action.hidden = false;
+  // 浮层相对视口定位，避免被表格的横向滚动容器截断。
+  const rect = toggle.getBoundingClientRect();
+  const bottom = innerWidth <= 720 ? requiredElement(".topbar").getBoundingClientRect().top - 8 : innerHeight - 10;
+  action.style.left = Math.max(8, Math.min(innerWidth - 8, rect.right) - action.offsetWidth) + "px";
+  action.style.top = Math.max(8, rect.bottom + action.offsetHeight + 6 < bottom
+    ? rect.bottom + 6 : rect.top - action.offsetHeight - 6) + "px";
+}, true);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !recordMenu) return;
+  const toggle = recordMenu.toggle;
+  closeRecordMenu();
+  toggle.focus({ preventScroll: true });
+});
+document.addEventListener("focusin", (event) => {
+  if (recordMenu && event.target !== recordMenu.action && event.target !== recordMenu.toggle) closeRecordMenu();
+});
+window.addEventListener("scroll", closeRecordMenu, true);
+window.addEventListener("resize", closeRecordMenu);
+
 /* ---------------------------------------------------------------- 登录 */
 
 function showLogin() {
+  closeRecordMenu();
+  closeSuggest();
+  document.title = "Bookeeper · 登录";
   requiredElement("#app").classList.add("hidden");
   requiredElement("#login").classList.remove("hidden");
   $("#login-password")?.focus();
@@ -209,7 +266,7 @@ requiredElement("#login-form").addEventListener("submit", async (event) => {
 
 requiredElement("#logout-btn").addEventListener("click", async () => {
   if (savingRows) return toast("正在保存，请稍候");
-  if (hasEntryDraft() && !window.confirm("退出会清除未保存的草稿，确定退出？")) return;
+  if ((hasEntryDraft() || hasConfigDraft()) && !window.confirm("退出会清除未保存的录入或配置，确定退出？")) return;
   try {
     await api("/api/logout", { method: "POST", body: {} });
   } catch (error) {
@@ -221,6 +278,8 @@ requiredElement("#logout-btn").addEventListener("click", async () => {
   state.boardInitialized = false;
   state.filters = { scope: "all", from: "", to: "", customer: "", model: "", q: "", quick: "month" };
   state.preview = {};
+  configSection = "names";
+  lastFormulaInput = null;
   selectedDay = "";
   editOrigin = null;
   restoreScroll = null;
@@ -230,7 +289,7 @@ requiredElement("#logout-btn").addEventListener("click", async () => {
 });
 
 window.addEventListener("beforeunload", (event) => {
-  if (state.meta && (savingRows || hasEntryDraft())) {
+  if (state.meta && (savingRows || hasEntryDraft() || hasConfigDraft())) {
     event.preventDefault();
     event.returnValue = true;
   }
@@ -255,7 +314,9 @@ async function afterLogin() {
   state.meta = await api<MetaData>("/api/meta");
   if (!state.entry.date) state.entry.date = state.meta.today;
   showApp();
-  requiredElement("#today-label").textContent = state.meta.today;
+  const label = requiredElement<HTMLTimeElement>("#today-label");
+  label.dateTime = state.meta.today;
+  label.textContent = formatDateZh(state.meta.today).replace(/ /g, "").replace("·", " ");
   switchTab(tabFromHash());
 }
 
@@ -267,14 +328,34 @@ function tabFromHash() {
 }
 
 window.addEventListener("hashchange", () => {
+  if (!state.meta || location.hash === "#page-title") return;
   const tab = tabFromHash();
   if (tab !== state.tab) switchTab(tab, { syncHash: false });
 });
 
 requiredElement("#tabs").addEventListener("click", (event) => {
   const tab = closest(event.target, ".tab")?.dataset.tab;
+  if (tab === state.tab) return window.scrollTo(0, 0);
   if (tab) switchTab(tab);
 });
+
+requiredElement(".skip-link").addEventListener("click", (event) => {
+  event.preventDefault();
+  requiredElement("#page-title").focus();
+});
+requiredElement("#go-entry").addEventListener("click", () => switchTab("entry"));
+
+function syncPageHeading() {
+  const editing = state.entry.editingId;
+  const title = state.tab === "board" ? "出车看板" : state.tab === "config" ? "账本配置"
+    : editing ? `编辑记录 #${editing}` : "出车录入";
+  requiredElement("#page-title").textContent = title;
+  document.title = title + " · Bookeeper";
+  const shortcut = requiredElement("#go-entry");
+  shortcut.hidden = state.tab !== "board";
+  requiredElement("span", shortcut).textContent = editing ? "继续编辑" : hasEntryDraft() ? "继续录入" : "记一笔";
+  requiredElement("svg", shortcut).toggleAttribute("hidden", !!editing || hasEntryDraft());
+}
 
 function switchTab(key: string, { syncHash = true } = {}) {
   const tab = TABS.find((item) => item === key) ?? "board";
@@ -283,10 +364,12 @@ function switchTab(key: string, { syncHash = true } = {}) {
     return toast("正在保存，请稍候");
   }
   if (state.tab !== tab) {
+    closeRecordMenu();
     closeSuggest();
     window.scrollTo(0, 0);
   }
   state.tab = tab;
+  syncPageHeading();
 
   $$(".tab").forEach((node) => {
     node.classList.toggle("is-active", node.dataset.tab === tab);
@@ -300,7 +383,10 @@ function switchTab(key: string, { syncHash = true } = {}) {
 
   if (tab === "board") renderBoard();
   if (tab === "entry") renderEntry();
-  if (tab === "config") renderConfig();
+  if (tab === "config") {
+    if (hasConfigDraft()) selectConfigSection(configSection);
+    else renderConfig();
+  }
 }
 
 /* ---------------------------------------------------------------- 录入页 */
@@ -313,6 +399,48 @@ let recentRequest = 0;
 const photoDrafts = new WeakMap<AppState["entry"]["photo"], OcrResult>();
 const photoDates = new WeakMap<AppState["entry"]["photo"], string>();
 
+// 每批草稿只保留原文件的临时地址。只有当前待识别的图片需要压缩后的请求数据。
+interface EntryPhoto {
+  url: string;
+  size: number;
+  rows: string[];
+  zoom: number;
+  x: number;
+  y: number;
+}
+
+interface EntryGallery {
+  items: EntryPhoto[];
+  index: number;
+  collapsed: boolean;
+}
+
+const galleries = new WeakMap<AppState["entry"], EntryGallery>();
+const photoBudget = 64 * 1024 * 1024;
+let photoObserver: ResizeObserver | undefined;
+
+function entryPhotos(entry = state.entry): EntryGallery {
+  let gallery = galleries.get(entry);
+  if (!gallery) {
+    gallery = { items: [], index: 0, collapsed: false };
+    galleries.set(entry, gallery);
+  }
+  return gallery;
+}
+
+function releasePhotos(entry: AppState["entry"], remove: (item: EntryPhoto) => boolean = () => true) {
+  const gallery = entryPhotos(entry);
+  const active = gallery.items[gallery.index];
+  gallery.items = gallery.items.filter((item) => {
+    if (!remove(item)) return true;
+    URL.revokeObjectURL(item.url);
+    return false;
+  });
+  const selected = gallery.items.indexOf(active);
+  gallery.index = selected < 0 ? Math.max(0, gallery.items.length - 1) : selected;
+  if (!gallery.items.length) galleries.delete(entry);
+}
+
 function hasEntryDraft() {
   return [state.entry, suspendedDraft].some((entry) => entry && (
     entry.photo.busy || entry.photo.dataUrl || entry.rows.some((row) => !rowIsEmpty(row))
@@ -321,6 +449,9 @@ function hasEntryDraft() {
 
 function resetEntrySession() {
   window.clearTimeout(amountTimer);
+  photoObserver?.disconnect();
+  releasePhotos(state.entry);
+  if (suspendedDraft) releasePhotos(suspendedDraft);
   ++amountToken;
   ++recentRequest;
   suspendedDraft = null;
@@ -363,32 +494,26 @@ function rowIsEmpty(row: EntryRow) {
 }
 
 function renderEntry(restoreScroll?: number) {
+  syncPageHeading();
   const meta = state.meta;
   if (!meta) return;
   if (!state.entry.rows.length) state.entry.rows = [makeRow()];
 
   const editing = state.entry.editingId;
   const scope = scopeDef(state.entry.scope);
+  const gallery = entryPhotos();
+  photoObserver?.disconnect();
 
   requiredElement("#view-entry").innerHTML = `
     <div class="stack">
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">${editing ? `编辑记录 #${editing}` : "录入"}</h2>
-            <p class="card-desc">${
-              editing
-                ? "只修改这条记录。保存或取消后会恢复之前的录入草稿。"
-                : "一天一批。顶部选择新增行的默认表，每行都能单独切换。核对后点保存。"
-            }</p>
-          </div>
-          <div class="spacer"></div>
+      <div class="card entry-composer">
+        <div class="entry-bar">
           <div class="entry-tools">
             <div class="segmented" id="scope-switch" aria-label="新增行默认表" ${editing ? "hidden" : ""}>
               ${meta.scopes
                 .map(
                   (item) =>
-                    `<button type="button" data-scope="${item.key}" class="${
+                    `<button type="button" data-scope="${item.key}" aria-pressed="${item.key === state.entry.scope}" title="新增行默认选${esc(item.label)}" class="${
                       item.key === state.entry.scope ? "is-active" : ""
                     }">${esc(item.label)}</button>`,
                 )
@@ -401,27 +526,30 @@ function renderEntry(restoreScroll?: number) {
               <input type="date" id="entry-date" required value="${esc(state.entry.date)}" />
             </label>
           </div>
+          ${editing ? '<span class="hint">保存或取消后，将恢复原来的草稿。</span>' : photoStripHtml(meta.ocr)}
         </div>
 
-        ${editing ? "" : photoStripHtml(meta.ocr)}
-
-        <div id="rows-wrap"></div>
-
-        <div class="entry-foot">
-          ${editing ? '<button class="btn btn-sm" type="button" id="cancel-edit">取消编辑</button>'
-            : '<button class="btn btn-sm" type="button" id="add-row">＋ 添加一行</button>'}
-          <span class="spacer"></span>
-          <span class="totals" id="entry-totals"></span>
-          ${editing ? "" : '<button class="btn btn-sm btn-ghost" type="button" id="clear-rows">清空</button>'}
-          <button class="btn btn-primary" type="button" id="save-rows">${editing ? "保存修改" : "保存"}</button>
+        <div class="entry-workspace${gallery.items.length ? " with-photos" : ""}">
+          ${gallery.items.length ? '<aside id="entry-photos" aria-label="台账原图"></aside>' : ""}
+          <div class="entry-fields">
+            ${editing ? "" : `<div id="entry-photo-review">${photoReviewHtml()}</div>`}
+            <div id="rows-wrap"></div>
+            <div class="entry-foot">
+              ${editing ? '<button class="btn btn-sm" type="button" id="cancel-edit">取消编辑</button>'
+                : '<button class="btn btn-sm" type="button" id="add-row">＋ 添加一行</button>'}
+              <span class="spacer"></span>
+              <span class="totals" id="entry-totals"></span>
+              ${editing ? "" : '<button class="btn btn-sm btn-ghost" type="button" id="clear-rows">清空</button>'}
+              <button class="btn btn-primary" type="button" id="save-rows">${editing ? "保存修改" : "保存"}</button>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="card card-tight" ${editing ? "hidden" : ""}>
         <div class="card-head">
           <div>
-            <h2 class="card-title">最近记录</h2>
-            <p class="card-desc">${esc(scope.label)}最近 10 条，点“编辑”会载入上面的表格</p>
+            <h2 class="card-title">最近记录 <span class="badge">${esc(scope.label)}</span></h2>
           </div>
           <div class="spacer"></div>
           <button class="btn btn-sm" type="button" id="refresh-recent">刷新</button>
@@ -431,6 +559,7 @@ function renderEntry(restoreScroll?: number) {
     </div>
   `;
 
+  renderEntryPhotos();
   renderRows();
   if (!savingRows) scheduleAmounts(0);
   if (!editing) {
@@ -442,69 +571,166 @@ function renderEntry(restoreScroll?: number) {
 }
 
 function photoStripHtml(ocr: MetaData["ocr"]) {
+  if (!ocr.enabled) return '<span class="hint">照片识别暂不可用</span>';
   const photo = state.entry.photo;
-  const result = photoDrafts.get(photo);
-  const date = result?.date || "";
-  const dated = dateIsValid(date);
-  const selected = photoDates.get(photo) ?? (dated ? date : "");
-
+  const pending = photo.dataUrl || photo.busy;
+  const count = entryPhotos().items.length;
+  const result = photoDrafts.has(photo);
   return `
-    <div class="photo-strip ${photo.dataUrl ? "has-image" : ""}" id="photo-strip" ${photo.busy ? 'aria-busy="true"' : ""}>
+    <div class="photo-strip${pending ? " has-image" : ""}" id="photo-strip" aria-busy="${photo.busy}">
       <input type="file" id="photo-file" accept="image/*" hidden />
       <input type="file" id="photo-camera" accept="image/*" capture="environment" hidden />
-      ${
-        photo.dataUrl
-          ? `<img class="photo-thumb" src="${photo.dataUrl}" alt="台账照片" />`
-          : `<span class="photo-mark">＋</span>`
-      }
-      <div class="photo-text">
-        <b>${photo.dataUrl ? "图片已就绪" : "拍照 / 粘贴台账"}</b>
-        <span class="hint">${
-          photo.dataUrl
-            ? "确认日期后可追加到草稿，保留已填内容。"
-            : "也可粘贴截图。点「开始识别」才会发送照片。"
-        }</span>
-      </div>
-      <div class="photo-actions">
-        ${
-          photo.dataUrl || photo.busy
-            ? `<button class="btn btn-sm btn-primary" type="button" data-photo-action="run" ${result ? "hidden" : ""} ${
-                ocr.enabled && !photo.busy ? "" : "disabled"
-              }>${photo.busy ? "识别中…" : "开始识别"}</button>
-               <button class="btn btn-sm" type="button" data-photo-action="clear">${photo.busy ? "取消处理" : "移除照片"}</button>`
-            : ocr.enabled ? `<button class="btn btn-sm" type="button" data-photo-action="camera">拍照</button>
-               <button class="btn btn-sm" type="button" data-photo-action="pick">选择照片</button>` : ""
-        }
-      </div>
       <span class="photo-status" id="photo-status" role="status">${esc(photo.status)}</span>
-    </div>
-    ${result ? `<section class="ocr-review">
-      <strong>待加入草稿 · ${result.entries.length} 条</strong>
-      <p class="ocr-warning">${dated ? `照片日期 ${esc(date)}。`
-        : "没有识别到有效日期，请核对原图并选择日期。"}不同日期请分批保存。</p>
+      ${!pending ? `
+        <span class="hint">${count ? "继续追加" : "可粘贴或拖入照片"}</span>
+        <button class="btn btn-sm" type="button" data-photo-action="camera">拍照</button>
+        <button class="btn btn-sm" type="button" data-photo-action="pick">选择照片</button>` : `
+        ${result || photo.busy ? "" : `<button class="btn btn-sm btn-primary" type="button" data-photo-action="run">${count > 1 ? `识别图 ${count}` : "开始识别"}</button>`}
+        <button class="btn btn-sm btn-ghost" type="button" data-photo-action="clear">${photo.busy ? "取消处理" : count > 1 ? `移除图 ${count}` : "移除照片"}</button>`}
+    </div>`;
+}
+
+function photoReviewHtml() {
+  const photo = state.entry.photo;
+  const result = photoDrafts.get(photo);
+  if (!result) return "";
+  const date = result.date || "";
+  const dated = dateIsValid(date);
+  const selected = photoDates.get(photo) ?? (dated ? date : "");
+  const n = entryPhotos().items.length;
+  return `
+    <section class="ocr-review">
       <details>
-        <summary>查看原图和识别明细</summary>
-        <div class="ocr-review-body"><img src="${photo.dataUrl}" alt="待核对的台账照片" style="width:100%;height:auto" />
+        <summary>图 ${n} · 待加入 ${result.entries.length} 条</summary>
+        <div class="ocr-review-body">
           ${result.entries.map((item, i) => `<p>${i + 1}. ${esc(scopeDef(item.table).label)} · ${esc(item.customer || "客户待核对")} ${esc(item.truck_model)}
             · ${Number(item.volume) > 0 ? `${fmt(item.volume, 3)} 方` : "方量待核对"} ${esc(item.note)}</p>`).join("")}
         </div>
       </details>
+      ${!dated ? '<p class="ocr-warning">未识别到日期，请对照原图选择。</p>' : ""}
       <div class="ocr-review-actions">
-        <label class="field">本张日期<input type="date" id="photo-date" value="${esc(selected)}" required /></label>
+        <label class="field"><span>照片日期</span><input type="date" id="photo-date" value="${esc(selected)}" required /></label>
         <button type="button" class="btn btn-primary" data-photo-action="append">确认日期并加入草稿</button>
       </div>
-    </section>` : ""}
-    ${
-      ocr.enabled
-        ? ""
-        : `<div class="notice" style="margin-top:10px"><div class="notice-body">
-             照片识别暂未配置，可以手工录入。
-           </div></div>`
-    }
-  `;
+    </section>`;
+}
+
+function positionEntryPhoto() {
+  const stage = $("#entry-photos .photo-stage");
+  const image = $<HTMLImageElement>("#entry-photos .photo-thumb");
+  const gallery = entryPhotos();
+  const item = gallery.items[gallery.index];
+  if (!stage || !image?.naturalWidth || !stage.clientWidth || !stage.clientHeight || !item) return;
+  stage.classList.toggle("is-zoomed", item.zoom > 1);
+  const ratio = item.zoom * Math.min(stage.clientWidth / image.naturalWidth, stage.clientHeight / image.naturalHeight);
+  image.style.width = `${Math.floor(image.naturalWidth * ratio)}px`;
+  image.style.height = `${Math.floor(image.naturalHeight * ratio)}px`;
+  stage.scrollLeft = item.x * stage.scrollWidth - stage.clientWidth / 2;
+  stage.scrollTop = item.y * stage.scrollHeight - stage.clientHeight / 2;
+}
+
+function renderEntryPhotos() {
+  const panel = $("#entry-photos");
+  const gallery = entryPhotos();
+  const { items, index, collapsed } = gallery;
+  const item = items[index];
+  photoObserver?.disconnect();
+  if (!panel || !item) return;
+  panel.classList.toggle("is-collapsed", collapsed);
+  panel.innerHTML = `
+    <div class="photo-toolbar">
+      <div class="photo-counter">
+        ${items.length > 1 ? '<button type="button" data-gallery="prev" aria-label="上一张">‹</button>' : ""}
+        <span aria-live="polite">图 ${index + 1}${items.length > 1 ? ` / ${items.length}` : ""}</span>
+        ${items.length > 1 ? '<button type="button" data-gallery="next" aria-label="下一张">›</button>' : ""}
+      </div>
+      <div class="photo-zoom" ${collapsed ? "hidden" : ""}>
+        <button type="button" data-gallery="zoom-out" aria-label="缩小">−</button>
+        <button type="button" data-gallery="fit" title="适应窗口" aria-label="适应窗口">${Math.round(item.zoom * 100)}%</button>
+        <button type="button" data-gallery="zoom-in" aria-label="放大">＋</button>
+      </div>
+      <button type="button" data-gallery="toggle" aria-expanded="${!collapsed}">${collapsed ? "展开原图" : "收起"}</button>
+    </div>
+    ${collapsed ? "" : `<div class="photo-stage" tabindex="0" aria-label="台账原图，放大后可拖动">
+      <img class="photo-thumb" src="${esc(item.url)}" draggable="false" alt="第 ${index + 1} 张台账原图" />
+    </div>`}`;
+
+  $$("#rows-wrap [data-source-photo]").forEach((button) => {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.sourcePhoto) === index && !collapsed));
+  });
+  if (collapsed) return;
+  const stage = requiredElement(".photo-stage", panel);
+  const image = requiredElement<HTMLImageElement>(".photo-thumb", panel);
+  const showImage = () => {
+    if (!image.isConnected) return;
+    if (image.naturalWidth) return positionEntryPhoto();
+    stage.innerHTML = `<div class="photo-unavailable" role="alert">
+      <p>原图暂时无法显示，请对照原文件核对明细。</p>
+      <button type="button" data-gallery="retry">重新加载</button>
+    </div>`;
+  };
+  if (image.complete) showImage();
+  else {
+    image.addEventListener("load", showImage, { once: true });
+    image.addEventListener("error", showImage, { once: true });
+  }
+  if (typeof ResizeObserver !== "undefined") {
+    photoObserver ??= new ResizeObserver(positionEntryPhoto);
+    photoObserver.observe(stage);
+  }
+  stage.addEventListener("scroll", () => {
+    if (!stage.isConnected || !stage.clientWidth || !stage.clientHeight) return;
+    item.x = (stage.scrollLeft + stage.clientWidth / 2) / stage.scrollWidth;
+    item.y = (stage.scrollTop + stage.clientHeight / 2) / stage.scrollHeight;
+  });
+  stage.addEventListener("dblclick", () => changeEntryPhoto(item.zoom === 1 ? "zoom-in" : "fit"));
+  stage.addEventListener("pointerdown", (event) => {
+    if (event.pointerType !== "mouse" || event.button !== 0 || item.zoom === 1) return;
+    const left = stage.scrollLeft;
+    const top = stage.scrollTop;
+    stage.setPointerCapture(event.pointerId);
+    stage.onpointermove = (move) => {
+      stage.scrollLeft = left + event.clientX - move.clientX;
+      stage.scrollTop = top + event.clientY - move.clientY;
+    };
+    stage.onlostpointercapture = () => { stage.onpointermove = null; };
+  });
+}
+
+function changeEntryPhoto(action: string) {
+  if (action === "retry") return renderEntryPhotos();
+  const gallery = entryPhotos();
+  const item = gallery.items[gallery.index];
+  if (!item) return;
+  if (action === "prev" || action === "next") {
+    const n = gallery.items.length;
+    gallery.index = (gallery.index + (action === "next" ? 1 : -1) + n) % n;
+    gallery.collapsed = false;
+  } else if (action === "toggle") {
+    gallery.collapsed = !gallery.collapsed;
+  } else {
+    const factor = action === "zoom-in" ? 1.6 : 1 / 1.6;
+    item.zoom = action === "fit" ? 1 : Math.min(8, Math.max(1, item.zoom * factor));
+    if (item.zoom === 1) item.x = item.y = 0.5;
+    requiredElement('[data-gallery="fit"]').textContent = `${Math.round(item.zoom * 100)}%`;
+    positionEntryPhoto();
+    return;
+  }
+  renderEntryPhotos();
+  $(`#entry-photos [data-gallery="${action}"]`)?.focus({ preventScroll: true });
+}
+
+function showSourcePhoto(index: number) {
+  const gallery = entryPhotos();
+  if (!gallery.items[index] || (gallery.index === index && !gallery.collapsed)) return;
+  gallery.index = index;
+  gallery.collapsed = false;
+  renderEntryPhotos();
 }
 
 function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
+  const gallery = entryPhotos();
+  const origin = row.fromOcr ? gallery.items.findIndex((item) => item.rows.includes(row.uid)) : -1;
   const scope = scopeDef(row.scope);
   const modelRequired = scope.fields.find((field) => field.key === "truck_model")?.required;
   const flag =
@@ -559,8 +785,9 @@ function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
       </td>
     </tr>
     ${
-      row.fromOcr && (row.raw || flag)
+      row.fromOcr && (origin >= 0 || row.raw || flag)
         ? `<tr class="ocr-source"><td colspan="7">
+             ${origin >= 0 ? `<button type="button" data-source-photo="${origin}" aria-label="对照第 ${origin + 1} 张原图" aria-pressed="${gallery.index === origin && !gallery.collapsed}">图 ${origin + 1}</button>` : ""}
              ${flag ? `<strong class="ocr-warning">请核对${row.uncertain.length ? " · " + esc(row.uncertain.join("、")) : "识别内容"}</strong> ` : ""}
              ${esc(row.raw)}
            </td></tr>` : ""
@@ -971,6 +1198,8 @@ async function saveRows() {
     if (editingId) {
       finishEditing();
     } else {
+      // 跨日时，待确认的下一张照片不在本次保存范围内。
+      releasePhotos(entry, (item) => item.rows.length > 0);
       entry.rows = [makeRow()];
       if (!entry.photo.dataUrl) entry.photo.status = "";
       renderEntry();
@@ -1081,10 +1310,7 @@ async function refreshRecent() {
                 }</td>
                 <td class="wrap muted" data-label="备注">${esc(row.remark) || "—"}</td>
                 <td data-label="" class="col-actions">
-                  <div class="row-actions">
-                    <button class="btn btn-sm" type="button" data-edit="${row.id}">编辑</button>
-                    <button class="btn btn-sm btn-danger" type="button" data-delete="${row.id}">删除</button>
-                  </div>
+                  <div class="row-actions">${recordActions(row.id)}</div>
                 </td>
               </tr>`,
               )
@@ -1104,10 +1330,7 @@ async function refreshRecent() {
             <div class="mob-sub">${esc(row.entry_date)} · ${fmt(row.volume, 3)} 方${
               row.remark ? ` · ${esc(row.remark)}` : ""
             }${row.amount_source === "manual" ? ' · <span class="badge badge-warn">手动</span>' : ""}</div>
-            <div class="mob-actions">
-              <button class="btn btn-sm" type="button" data-edit="${row.id}">编辑</button>
-              <button class="btn btn-sm btn-danger" type="button" data-delete="${row.id}">删除</button>
-            </div>
+            <div class="mob-actions">${recordActions(row.id)}</div>
           </div>`,
           )
           .join("")}
@@ -1325,6 +1548,9 @@ async function loadPhotoFile(file: File) {
   }
 
   const previous = state.entry.photo;
+  const retained = entryPhotos().items.reduce((size, item) => size + (item.rows.length ? item.size : 0), 0);
+  if (file.size > photoBudget) return toast("这张照片超过 64 MB，请先缩小文件", true);
+  if (retained + file.size > photoBudget) return toast("本批照片超过 64 MB，请先保存已核对的草稿再继续", true);
   if (previous.dataUrl && !window.confirm("替换当前尚未加入草稿的照片？已填的草稿会保留。")) return;
 
   const photo = { dataUrl: "", status: "正在处理图片…", busy: true };
@@ -1333,9 +1559,15 @@ async function loadPhotoFile(file: File) {
   try {
     const dataUrl = await compressImage(file);
     if (state.entry.photo !== photo) return;
+    const url = URL.createObjectURL(file);
+    releasePhotos(state.entry, (item) => !item.rows.length);
+    const gallery = entryPhotos();
+    gallery.items.push({ url, size: file.size, rows: [], zoom: 1, x: 0.5, y: 0.5 });
+    gallery.index = gallery.items.length - 1;
+    gallery.collapsed = false;
     photo.dataUrl = dataUrl;
     photo.busy = false;
-    photo.status = "图片已就绪，点「开始识别」";
+    photo.status = "点识别后发送照片";
   } catch (error) {
     if (state.entry.photo !== photo) return;
     state.entry.photo = previous;
@@ -1390,6 +1622,14 @@ document.addEventListener("paste", async (event) => {
   await loadPhotoFile(file);
 });
 
+function renderPhotoControls() {
+  if (!state.meta || state.tab !== "entry" || state.entry.editingId) return;
+  const strip = $("#photo-strip");
+  const review = $("#entry-photo-review");
+  if (strip) strip.outerHTML = photoStripHtml(state.meta.ocr);
+  if (review) review.innerHTML = photoReviewHtml();
+}
+
 async function runOcr() {
   const photo = state.entry.photo;
   if (savingRows || !photo.dataUrl || photo.busy || state.entry.editingId || photoDrafts.has(photo)) return;
@@ -1397,7 +1637,8 @@ async function runOcr() {
 
   photo.busy = true;
   photo.status = "识别中，通常 15–40 秒…";
-  renderEntry();
+  showSourcePhoto(entryPhotos().items.length - 1);
+  renderPhotoControls();
 
   try {
     const result = await api<OcrResult>("/api/ocr", {
@@ -1406,7 +1647,7 @@ async function runOcr() {
     if (state.entry.photo !== photo) return;
     if (result.entries?.length) {
       photoDrafts.set(photo, result);
-      photo.status = "识别完成，尚未加入草稿";
+      photo.status = "";
     } else {
       photo.status = "没有识别到明细，请重试或手工填写";
     }
@@ -1416,7 +1657,7 @@ async function runOcr() {
   } finally {
     if (state.entry.photo === photo) {
       photo.busy = false;
-      if (state.tab === "entry" && state.meta) renderEntry();
+      renderPhotoControls();
     }
   }
 }
@@ -1452,10 +1693,18 @@ function appendPhotoDrafts() {
     }),
   );
 
+  const gallery = entryPhotos();
+  const pending = gallery.items.find((item) => !item.rows.length);
+  if (pending) {
+    pending.rows = mapped.map((row) => row.uid);
+    gallery.index = gallery.items.indexOf(pending);
+    gallery.collapsed = false;
+  }
   entry.rows = [...kept, ...mapped];
   entry.date = date;
-  entry.photo = { dataUrl: "", status: `已追加 ${mapped.length} 条，请逐行核对后保存`, busy: false };
+  entry.photo = { dataUrl: "", status: "", busy: false };
   renderEntry();
+  toast(`已加入 ${mapped.length} 条草稿`);
   $(`tr[data-row="${mapped[0].uid}"]`)?.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
@@ -1463,8 +1712,20 @@ function appendPhotoDrafts() {
 
 const viewEntry = requiredElement("#view-entry");
 
+viewEntry.addEventListener("focusin", (event) => {
+  const uid = closest(event.target, "tr[data-row]")?.dataset.row;
+  const gallery = entryPhotos();
+  if (savingRows || !uid || gallery.collapsed) return;
+  const index = gallery.items.findIndex((item) => item.rows.includes(uid));
+  if (index >= 0) showSourcePhoto(index);
+});
+
 viewEntry.addEventListener("click", async (event) => {
   if (savingRows) return;
+  const galleryAction = closest(event.target, "[data-gallery]")?.dataset.gallery;
+  if (galleryAction) return changeEntryPhoto(galleryAction);
+  const source = closest(event.target, "[data-source-photo]")?.dataset.sourcePhoto;
+  if (source !== undefined) return showSourcePhoto(Number(source));
   const photoAction = closest(event.target, "[data-photo-action]")?.dataset.photoAction;
   if (photoAction && state.entry.editingId) return;
   if (photoAction === "append") return appendPhotoDrafts();
@@ -1473,6 +1734,7 @@ viewEntry.addEventListener("click", async (event) => {
   if (photoAction === "run") return runOcr();
   if (photoAction === "clear") {
     if (photoDrafts.has(state.entry.photo) && !window.confirm("放弃这张照片尚未加入草稿的识别结果？")) return;
+    releasePhotos(state.entry, (item) => !item.rows.length);
     state.entry.photo = { dataUrl: "", status: "", busy: false };
     return renderEntry();
   }
@@ -1504,9 +1766,11 @@ viewEntry.addEventListener("click", async (event) => {
 
   if (closest(event.target, "#clear-rows")) {
     if (state.entry.editingId) return;
-    if (state.entry.rows.some((row) => !rowIsEmpty(row)) && !window.confirm("清空所有未保存的录入行？")) return;
+    const hasPhotos = entryPhotos().items.length || state.entry.photo.busy;
+    if (hasEntryDraft() && !window.confirm(hasPhotos ? "清空未保存的草稿和本批照片？" : "清空所有未保存的录入行？")) return;
+    releasePhotos(state.entry);
+    state.entry.photo = { dataUrl: "", status: "", busy: false };
     state.entry.rows = [makeRow()];
-    if (!state.entry.photo.dataUrl && !state.entry.photo.busy) state.entry.photo.status = "";
     renderEntry();
     return;
   }
@@ -1522,6 +1786,14 @@ viewEntry.addEventListener("click", async (event) => {
     if (!rowIsEmpty(removing) && !window.confirm(`移除未保存的草稿「${removing.customer_name || "未填客户"}」？`)) return;
     state.entry.rows = state.entry.rows.filter((row) => row.uid !== remove);
     if (!state.entry.rows.length) state.entry.rows = [makeRow()];
+    const origin = entryPhotos().items.find((item) => item.rows.includes(remove));
+    if (origin) {
+      origin.rows = origin.rows.filter((uid) => uid !== remove);
+      if (!origin.rows.length) {
+        releasePhotos(state.entry, (item) => item === origin);
+        return renderEntry();
+      }
+    }
     renderRows();
     scheduleAmounts(0);
     return;
@@ -1692,55 +1964,45 @@ function renderBoard() {
     ).join("");
   };
 
+  // 切回看板时保留未提交的输入，编辑返回则恢复当时生效的查询。
+  const draft = $("#filter-form") && restoreScroll === null ? readFilters() : state.filters;
+  const expanded = $("#filter-toggle")?.getAttribute("aria-expanded") === "true";
   requiredElement("#view-board").innerHTML = `
     <div class="stack">
-      <div class="card card-tight">
+      <div class="card card-tight board-filters">
         <form id="filter-form">
-          <div class="filter-row">
-            <div class="quick-dates" id="quick-dates">
+          <div class="board-toolbar">
+            <div class="quick-dates" id="quick-dates" role="group" aria-label="快捷时间范围">
               ${[
                 ["lunarYear", meta.lunar ? "农历年" : "今年"],
-                ["month", "本月"],
-                ["lastMonth", "上月"],
-                ["week", "近7天"],
-                ["today", "今天"],
-                ["yesterday", "昨天"],
-                ["all", "全部"],
-              ]
-                .map(
-                  ([key, label]) =>
-                    `<button type="button" data-quick="${key}" class="${
-                      state.filters.quick === key ? "is-active" : ""
-                    }">${label}</button>`,
-                )
-                .join("")}
+                ["month", "本月"], ["lastMonth", "上月"], ["week", "近7天"],
+                ["today", "今天"], ["yesterday", "昨天"], ["all", "全部"],
+              ].map(([key, label]) => `<button type="button" data-quick="${key}">${label}</button>`).join("")}
             </div>
-            <label class="field"><span>开始</span><input type="date" id="f-from" value="${esc(state.filters.from)}" /></label>
-            <label class="field"><span>结束</span><input type="date" id="f-to" value="${esc(state.filters.to)}" /></label>
+            <button type="button" class="btn" id="filter-toggle" aria-controls="filter-fields" aria-expanded="${expanded}">
+              筛选<span class="board-chevron" aria-hidden="true"></span>
+            </button>
+            <input type="search" id="f-q" aria-label="搜索客户或备注" value="${esc(draft.q)}" placeholder="客户 / 备注" />
+            <button class="btn btn-primary" type="submit">查询</button>
+            <button class="btn" type="button" id="export-btn" disabled>导出<span> CSV</span></button>
           </div>
-          <div class="filter-row filter-row-bottom">
-            <label class="field"><span>表</span>
+          <div id="filter-fields"${expanded ? "" : " hidden"}>
+            <label class="field"><span>开始日期</span><input type="date" id="f-from" value="${esc(draft.from)}" /></label>
+            <label class="field"><span>结束日期</span><input type="date" id="f-to" value="${esc(draft.to)}" /></label>
+            <label class="field"><span>出车类型</span>
               <select id="f-scope">
-                <option value="all"${state.filters.scope === "all" ? " selected" : ""}>全部</option>
-                ${meta.scopes
-                  .map(
-                    (scope) =>
-                      `<option value="${scope.key}"${state.filters.scope === scope.key ? " selected" : ""}>${esc(
-                        scope.label,
-                      )}</option>`,
-                  )
-                  .join("")}
+                <option value="all">全部</option>
+                ${meta.scopes.map((scope) =>
+                  `<option value="${scope.key}"${draft.scope === scope.key ? " selected" : ""}>${esc(scope.label)}</option>`
+                ).join("")}
               </select>
             </label>
-            <label class="field"><span>客户</span><select id="f-customer">${options("customer", state.filters.customer)}</select></label>
-            <label class="field"><span>车型</span><select id="f-model">${options("truck_model", state.filters.model)}</select></label>
-            <label class="field grow"><span>搜索</span><input type="search" id="f-q" value="${esc(
-              state.filters.q,
-            )}" placeholder="客户 / 备注" /></label>
-            <div class="btn-row">
-              <button class="btn btn-primary" type="submit">查询</button>
-              <button class="btn" type="button" id="export-btn" disabled>导出 CSV</button>
-            </div>
+            <label class="field"><span>客户</span><select id="f-customer">${options("customer", draft.customer)}</select></label>
+            <label class="field"><span>车型</span><select id="f-model">${options("truck_model", draft.model)}</select></label>
+          </div>
+          <div class="board-criteria">
+            <div id="filter-summary" aria-live="polite"></div>
+            <button class="btn btn-ghost btn-sm" id="filter-reset" type="button" title="恢复默认时间范围并清除其他筛选">重置</button>
           </div>
           <p id="filter-status" class="filter-status" role="status" hidden>筛选条件已修改，请查询后再操作或导出。</p>
         </form>
@@ -1775,6 +2037,20 @@ function filterParams(filters = state.filters) {
   return params.toString();
 }
 
+function expandFilters(open: boolean) {
+  requiredElement("#filter-fields").hidden = !open;
+  requiredElement("#filter-toggle").setAttribute("aria-expanded", String(open));
+}
+
+function renderFilterSummary() {
+  const { scope, customer, model, q } = state.filters;
+  const type = state.meta?.scopes.find((item) => item.key === scope)?.label;
+  const tags = [type, customer && `客户 · ${customer}`, model && `车型 · ${model}`, q && `搜索 · ${q}`];
+  requiredElement("#filter-summary").innerHTML = `
+    <span class="kpi-range">${esc(rangeLabel())}</span>
+    ${tags.filter(Boolean).map((tag) => `<span class="board-tag">${esc(tag)}</span>`).join("")}`;
+}
+
 // 表单是待查询的条件，导出、编辑、删除只针对当前已展示的查询结果。
 function syncBoardActions() {
   const draft = readFilters();
@@ -1786,7 +2062,9 @@ function syncBoardActions() {
     if (button instanceof HTMLButtonElement) button.disabled = disabled;
   }
   for (const button of $$("#quick-dates button")) {
-    button.classList.toggle("is-active", button.dataset.quick === draft.quick);
+    const active = button.dataset.quick === draft.quick;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
   }
   return !disabled;
 }
@@ -1801,6 +2079,7 @@ async function loadDashboard() {
   const body = requiredElement("#board-body");
   document.body.classList.remove("health-bad", "health-warn");
   state.dashboard = null;
+  renderFilterSummary();
   grid.innerHTML = `<div class="kpi-group"><div class="kpi-skeleton"></div></div>`.repeat(3);
   body.innerHTML = '<div class="empty" role="status">正在查询…</div>';
   syncBoardActions();
@@ -1835,28 +2114,22 @@ function renderBoardBody() {
   const pumpShare = totalVolume > 0 ? Math.round((pump.volume / totalVolume) * 100) : 0;
   const mixerShare = totalVolume > 0 ? 100 - pumpShare : 0;
 
-  requiredElement("#kpi-grid").innerHTML = `
-    <div class="kpi-group is-accent">
-      <div class="kpi-group-head">总计 <span class="kpi-range">${esc(rangeLabel())}</span></div>
-      <div class="kpi-row"><span>总方量</span><b>${fmt(kpi.volume, 3)}<small>方</small></b></div>
-      <div class="kpi-row"><span>记录数</span><b>${pump.count + mixer.count}<small>条</small></b></div>
-      <div class="kpi-row"><span>总金额</span><b>${fmt(kpi.amount)}<small>元</small></b></div>
-    </div>
-    <div class="kpi-group">
-      <div class="kpi-group-head">泵车</div>
-      <div class="kpi-row"><span>方量</span><b>${fmt(pump.volume, 3)}<small>方</small></b></div>
-      <div class="kpi-row"><span>记录数</span><b>${pump.count}<small>条</small></b></div>
-      <div class="kpi-row"><span>金额</span><b>${fmt(pump.amount)}<small>元</small></b></div>
-      <div class="share-bar" title="方量占比 ${pumpShare}%"><span style="width:${pumpShare}%"></span></div>
-    </div>
-    <div class="kpi-group">
-      <div class="kpi-group-head">搅拌车</div>
-      <div class="kpi-row"><span>方量</span><b>${fmt(mixer.volume, 3)}<small>方</small></b></div>
-      <div class="kpi-row"><span>记录数</span><b>${mixer.count}<small>条</small></b></div>
-      <div class="kpi-row"><span>金额</span><b>${fmt(mixer.amount)}<small>元</small></b></div>
-      <div class="share-bar" title="方量占比 ${mixerShare}%"><span class="is-mixer" style="width:${mixerShare}%"></span></div>
-    </div>
-  `;
+  const summary = (type: "total" | Scope, label: string, values: Pick<GroupTotals, "count" | "volume" | "amount">, share?: number) => `
+    <div class="kpi-group ${type === "total" ? "is-accent" : `is-${type}`}">
+      <div class="kpi-group-head">${label}</div>
+      <span class="board-count">${fmt(values.count)} 条</span>
+      <b class="board-volume">${fmt(values.volume, 3)}<small>方</small></b>
+      <b class="board-money">${fmt(values.amount)}<small>元</small></b>
+      ${share === undefined ? "" : `<div class="share-bar" title="方量占比 ${share}%">
+        <span class="is-${type}" style="width:${share}%"></span>
+      </div>`}
+    </div>`;
+
+  requiredElement("#kpi-grid").innerHTML = [
+    summary("total", "总计", kpi),
+    summary("pump", "泵车", pump, pumpShare),
+    summary("mixer", "搅拌车", mixer, mixerShare),
+  ].join("");
 
   const notices = [];
   if (!data.priceConfigured) {
@@ -1875,19 +2148,20 @@ function renderBoardBody() {
   document.body.classList.toggle("health-warn", health === "warn");
 
   requiredElement("#board-body").innerHTML = `
-    ${notices
-      .map((text) => `<div class="card card-tight"><div class="notice"><div class="notice-body">${esc(text)}</div></div></div>`)
-      .join("")}
+    ${notices.length ? `<div class="notice" role="status"><div class="notice-body">
+      ${notices.map((text) => `<div>${esc(text)}</div>`).join("")}
+    </div></div>` : ""}
 
-    <div class="card card-tight">
+    <div class="card card-tight board-daily">
       <div class="card-head">
         <div>
-          <h2 class="card-title">明细</h2>
-          <p class="card-desc" id="detail-desc">按天翻页</p>
+          <h2 class="card-title">每日明细</h2>
+          <p class="card-desc" id="detail-desc" aria-live="polite"></p>
         </div>
         <div class="spacer"></div>
-        <div class="day-nav" id="day-nav"></div>
+        <div class="day-nav" id="day-nav" role="group" aria-label="按出车日查看"></div>
       </div>
+      <section id="board-calendar" aria-label="出车日历" hidden></section>
       <div id="detail-table"></div>
     </div>
 
@@ -1895,14 +2169,14 @@ function renderBoardBody() {
       <div class="card-head">
         <div><h2 class="card-title">出车趋势</h2></div>
         <div class="spacer"></div>
-        <div class="segmented" id="chart-metric">
+        <div class="segmented" id="chart-metric" role="group" aria-label="趋势指标">
           ${[
             ["volume", "方量"],
             ["amount", "金额"],
           ]
             .map(
               ([key, label]) =>
-                `<button type="button" data-metric="${key}" class="${
+                `<button type="button" data-metric="${key}" aria-pressed="${state.chartMetric === key}" class="${
                   state.chartMetric === key ? "is-active" : ""
                 }">${label}</button>`,
             )
@@ -1916,11 +2190,11 @@ function renderBoardBody() {
       <div class="card-head">
         <div><h2 class="card-title">分组汇总</h2><p class="card-desc">统计筛选范围内的全部记录</p></div>
         <div class="spacer"></div>
-        <div class="segmented" id="group-tabs">
+        <div class="segmented" id="group-tabs" role="group" aria-label="汇总方式">
           ${BOARD_GROUPS
             .map(
               ([key, label]) =>
-                `<button type="button" data-group="${key}" class="${state.groupBy === key ? "is-active" : ""}">${label}</button>`,
+                `<button type="button" data-group="${key}" aria-pressed="${state.groupBy === key}" class="${state.groupBy === key ? "is-active" : ""}">${label}</button>`,
             )
             .join("")}
         </div>
@@ -1939,7 +2213,7 @@ function rangeLabel() {
   const lunar = state.meta?.lunar;
   if (!from && !to) return "全部时间";
   if (quick === "lunarYear" && lunar) {
-    return `${lunar.label}（${lunar.zodiac}）· ${from} 起`; // 例如「农历丙午年（马）· 2026-02-17 起」
+    return `${lunar.label}（${lunar.zodiac}）· ${from} 至 ${to}`;
   }
   if (from === to) return from;
   return `${from || "不限起始"} ~ ${to || "不限结束"}`;
@@ -2119,10 +2393,7 @@ function renderDetailTable() {
                 }${row.amount_source === "manual" ? ' <span class="badge badge-warn">手动</span>' : ""}</td>
                 <td class="wrap muted detail-remark">${esc(row.remark) || "—"}</td>
                 <td class="col-actions">
-                  <div class="row-actions">
-                    <button class="btn btn-sm" type="button" data-edit="${row.id}">编辑</button>
-                    <button class="btn btn-sm btn-danger" type="button" data-delete="${row.id}">删除</button>
-                  </div>
+                  <div class="row-actions">${recordActions(row.id)}</div>
                 </td>
               </tr>`,
               )
@@ -2144,10 +2415,7 @@ function renderDetailTable() {
               row.amount_error ? "公式错误" : `${fmt(row.amount)}<small>元</small>`
             }</span></div>
             <div class="mob-sub">${fmt(row.volume, 3)} 方${row.amount_source === "manual" ? ' <span class="badge badge-warn">手动</span>' : ""}</div>
-            <div class="mob-actions">
-              <button class="btn btn-sm" type="button" data-edit="${row.id}">编辑</button>
-              <button class="btn btn-sm btn-danger" type="button" data-delete="${row.id}">删除</button>
-            </div>
+            <div class="mob-actions">${recordActions(row.id)}</div>
             ${row.remark ? `<div class="mob-remark">${esc(row.remark)}</div>` : ""}
           </div>`,
           )
@@ -2155,20 +2423,74 @@ function renderDetailTable() {
       </div>`
     : `<div class="empty">当前筛选条件下没有数据</div>`;
 
-  const nav = $("#day-nav");
-  if (nav) {
-    nav.innerHTML = days.length ? `
-      <select id="day-jump" class="day-jump" aria-label="定位出车日期">
-        ${days.map(({ key }) =>
-          `<option value="${esc(key)}"${key === selectedDay ? " selected" : ""}>${esc(key)}</option>`
-        ).join("")}
-      </select>
-      <button class="btn btn-sm" type="button" data-page="prev" ${state.page >= totalPages ? "disabled" : ""}>上一出车日</button>
-      <button class="btn btn-sm" type="button" data-page="today" ${day.key === state.meta?.today ? "disabled" : ""}>今天</button>
-      <button class="btn btn-sm" type="button" data-page="next" ${state.page <= 1 ? "disabled" : ""}>下一出车日</button>
-    ` : "";
+  // 翻天只更新值和可用状态，保留原下拉框和按钮的键盘焦点。
+  if (days.length && !$("#day-jump")) {
+    const months = [...new Set(days.map(({ key }) => key.slice(0, 7)).filter((key) => /^\d{4}-\d{2}$/.test(key)))];
+    requiredElement("#day-nav").innerHTML = `
+      <div class="board-date">
+        <select id="day-jump" class="day-jump" aria-label="定位出车日期">
+          ${days.map(({ key }) => `<option value="${esc(key)}">${esc(key)}</option>`).join("")}
+        </select>
+        <button class="btn btn-sm" type="button" id="calendar-toggle" aria-controls="board-calendar" aria-expanded="false"${months.length ? "" : " hidden"}>
+          <svg aria-hidden="true" class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M8 15h.1m4 0h.1m4 0h.1"/></svg>日历
+        </button>
+      </div>
+      <div class="board-step">
+        <button class="btn btn-sm" type="button" data-page="prev">上一出车日</button>
+        <button class="btn btn-sm" type="button" data-page="today">今天</button>
+        <button class="btn btn-sm" type="button" data-page="next">下一出车日</button>
+      </div>`;
+    requiredElement("#board-calendar").innerHTML = `
+      <div class="calendar-tools">
+        <button class="btn btn-sm" type="button" data-month-step="prev" aria-label="上个出车月">‹</button>
+        <select id="calendar-month" aria-label="选择出车月份">
+          ${months.map((key) => `<option value="${key}">${key.slice(0, 4)} 年 ${Number(key.slice(5))} 月</option>`).join("")}
+        </select>
+        <button class="btn btn-sm" type="button" data-month-step="next" aria-label="下个出车月">›</button>
+      </div>
+      <div class="calendar-grid"></div>
+      <div class="calendar-hint" role="status"></div>`;
+  }
+  if (days.length) {
+    requiredElement<HTMLSelectElement>("#day-jump").value = selectedDay;
+    requiredElement<HTMLButtonElement>('[data-page="prev"]').disabled = state.page >= totalPages;
+    requiredElement<HTMLButtonElement>('[data-page="today"]').disabled = day.key === state.meta?.today;
+    requiredElement<HTMLButtonElement>('[data-page="next"]').disabled = state.page <= 1;
+    closeCalendar();
   }
   syncBoardActions();
+}
+
+function closeCalendar() {
+  requiredElement("#board-calendar").hidden = true;
+  requiredElement("#calendar-toggle").setAttribute("aria-expanded", "false");
+}
+
+function renderCalendar() {
+  const select = requiredElement<HTMLSelectElement>("#calendar-month");
+  if (!select.value) return;
+  const [year, month] = select.value.split("-").map(Number);
+  const offset = (new Date(Date.UTC(year, month - 1, 1)).getUTCDay() + 6) % 7;
+  const numDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const counts = new Map<string, number>();
+  for (const row of state.dashboard?.rows || []) {
+    const key = row.entry_date;
+    if (key?.startsWith(select.value + "-")) counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const cells = [..."一二三四五六日"].map((day) => `<span>${day}</span>`);
+  if (offset) cells.push(`<span style="grid-column: span ${offset}" aria-hidden="true"></span>`);
+  for (let i = 1; i <= numDays; i++) {
+    const key = `${select.value}-${String(i).padStart(2, "0")}`;
+    const count = counts.get(key) || 0;
+    const label = `${key}，${count ? `${count} 条记录` : "无记录"}`;
+    cells.push(`<button type="button" data-calendar-day="${key}" title="${label}" aria-label="${label}"
+      aria-pressed="${selectedDay === key}" ${key === state.meta?.today ? 'aria-current="date"' : ""}
+      ${count ? "" : "disabled"}>${i}</button>`);
+  }
+  requiredElement(".calendar-grid").innerHTML = cells.join("");
+  requiredElement(".calendar-hint").textContent = `本月有 ${counts.size} 个出车日，圆点标记符合筛选的日期`;
+  requiredElement<HTMLButtonElement>('[data-month-step="prev"]').disabled = select.selectedIndex >= select.length - 1;
+  requiredElement<HTMLButtonElement>('[data-month-step="next"]').disabled = select.selectedIndex <= 0;
 }
 
 /* ---------------------------------------------------------------- 看板事件 */
@@ -2192,15 +2514,66 @@ viewBoard.addEventListener("input", (event) => {
 viewBoard.addEventListener("change", (event) => {
   const jump = closest<HTMLSelectElement>(event.target, "#day-jump");
   if (jump) return jumpToDay(jump.value);
+  if (closest(event.target, "#calendar-month")) return renderCalendar();
   if (closest(event.target, "#filter-form")) syncBoardActions();
 });
 
+viewBoard.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && $("#board-calendar:not([hidden])")) {
+    closeCalendar();
+    $("#calendar-toggle")?.focus();
+  }
+});
+
 viewBoard.addEventListener("click", async (event) => {
+  if (closest(event.target, "#calendar-toggle")) {
+    const panel = requiredElement("#board-calendar");
+    if (!panel.hidden) return closeCalendar();
+    const month = requiredElement<HTMLSelectElement>("#calendar-month");
+    month.value = selectedDay.slice(0, 7);
+    if (!month.value) month.selectedIndex = 0;
+    renderCalendar();
+    panel.hidden = false;
+    requiredElement("#calendar-toggle").setAttribute("aria-expanded", "true");
+    month.focus({ preventScroll: true });
+    return;
+  }
+  const step = closest(event.target, "[data-month-step]")?.dataset.monthStep;
+  if (step) {
+    const month = requiredElement<HTMLSelectElement>("#calendar-month");
+    month.selectedIndex += step === "prev" ? 1 : -1;
+    renderCalendar();
+    return;
+  }
+  const date = closest(event.target, "[data-calendar-day]")?.dataset.calendarDay;
+  if (date) {
+    jumpToDay(date);
+    $("#calendar-toggle")?.focus();
+    return;
+  }
+
+  if (closest(event.target, "#filter-toggle")) {
+    const open = requiredElement("#filter-fields").hidden;
+    if (!open && !requiredElement<HTMLFormElement>("#filter-form").reportValidity()) return;
+    expandFilters(open);
+    return;
+  }
+  const reset = closest(event.target, "#filter-reset");
   const quick = closest(event.target, "[data-quick]")?.dataset.quick;
-  if (quick) {
+  if (reset || quick) {
+    if (reset) {
+      requiredElement<HTMLSelectElement>("#f-scope").value = "all";
+      requiredElement<HTMLSelectElement>("#f-model").value = "";
+      requiredElement<HTMLSelectElement>("#f-customer").value = "";
+      requiredElement<HTMLInputElement>("#f-q").value = "";
+      selectedDay = "";
+      expandFilters(false);
+    }
     state.filters = readFilters();
-    applyQuick(quick);
-    renderBoard();
+    applyQuick(quick || "lunarYear");
+    requiredElement<HTMLInputElement>("#f-from").value = state.filters.from;
+    requiredElement<HTMLInputElement>("#f-to").value = state.filters.to;
+    loadDashboard();
     return;
   }
 
@@ -2208,7 +2581,10 @@ viewBoard.addEventListener("click", async (event) => {
   const group = BOARD_GROUPS.find(([key]) => key === groupKey)?.[0];
   if (group) {
     state.groupBy = group;
-    $$("#group-tabs button").forEach((button) => button.classList.toggle("is-active", button.dataset.group === group));
+    $$("#group-tabs button").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.group === group);
+      button.setAttribute("aria-pressed", String(button.dataset.group === group));
+    });
     renderGroupTable();
     return;
   }
@@ -2216,7 +2592,10 @@ viewBoard.addEventListener("click", async (event) => {
   const metric = closest(event.target, "[data-metric]")?.dataset.metric;
   if (metric === "amount" || metric === "volume") {
     state.chartMetric = metric;
-    $$("#chart-metric button").forEach((button) => button.classList.toggle("is-active", button.dataset.metric === metric));
+    $$("#chart-metric button").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.metric === metric);
+      button.setAttribute("aria-pressed", String(button.dataset.metric === metric));
+    });
     renderChart();
     return;
   }
@@ -2227,7 +2606,7 @@ viewBoard.addEventListener("click", async (event) => {
     return;
   }
 
-  const page = closest(event.target, "[data-page]")?.dataset.page;
+  const page = closest(event.target, "#day-nav button[data-page]")?.dataset.page;
   if (page) {
     if (page === "today") return jumpToDay(state.meta?.today || "");
     // 出车日按新到旧排列，“上一出车日”指更早的日期。
@@ -2266,10 +2645,12 @@ viewBoard.addEventListener("submit", (event) => {
   const filters = readFilters();
   if (filters.from && filters.to && filters.from > filters.to) {
     toast("开始日期不能晚于结束日期", true);
+    expandFilters(true);
     $("#f-from")?.focus();
     return;
   }
   state.filters = filters;
+  expandFilters(false);
   loadDashboard();
 });
 
@@ -2311,6 +2692,22 @@ function previewSample(scopeKey: Scope): PreviewSample {
 }
 
 let configSection = "names";
+
+function hasConfigDraft() {
+  if (!state.meta) return false;
+  const inputs = viewConfig.querySelectorAll<HTMLInputElement>("#price-form input, .inline-add input");
+  if (Array.from(inputs).some(input => input.value !== input.defaultValue || input.validity.badInput)) return true;
+  return state.meta.scopes.some(({ key }) => {
+    const card = viewConfig.querySelector<HTMLElement>(`.rule-card[data-scope="${key}"]`);
+    const saved = state.meta?.formulas[key];
+    if (!card || !saved) return false;
+    return (["amount_formula", "volume_formula", "amount_decimals"] as const).some(field => {
+      const control = card.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-formula="${field}"]`);
+      return control && control.value.trim() !== String(saved[field]);
+    });
+  });
+}
+
 function selectConfigSection(section: string) {
   configSection = section;
   for (const node of $$("#view-config [data-settings]")) {
@@ -2336,8 +2733,8 @@ function renderConfig() {
     <div class="stack">
       <nav class="segmented settings-nav" aria-label="设置分类">
         <button type="button" data-open-settings="names">客户与车型</button>
-        <button type="button" data-open-settings="rules">计价规则</button>
         <button type="button" data-open-settings="prices">单价表</button>
+        <button type="button" data-open-settings="rules">计价规则</button>
       </nav>
       <div class="card" data-settings="rules" hidden>
         <div class="card-head">
@@ -2367,7 +2764,7 @@ function renderConfig() {
         <div>
           <form id="price-form">
             <div class="form-grid">
-              <label class="field"><span>表</span>
+              <label class="field"><span>出车类型</span>
                 <select id="p-scope">
                   ${meta.scopes.map((scope) => `<option value="${scope.key}">${esc(scope.label)}</option>`).join("")}
                 </select>
@@ -2383,7 +2780,7 @@ function renderConfig() {
             </div>
             <div class="form-actions">
               <button class="btn btn-primary btn-sm" type="submit">保存单价</button>
-              <span class="hint">匹配顺序：客户+车型 → 客户 → 车型 → 全局（*）</span>
+              <span class="hint">留空或填 * 表示全部。优先匹配客户和车型，其次按客户、车型、默认单价匹配。</span>
             </div>
           </form>
           <div id="price-table" style="margin-top:14px"></div>
@@ -2464,7 +2861,7 @@ function ruleCardHtml(scope: ScopeDefinition, meta: MetaData) {
         <button class="btn btn-primary btn-sm" type="button" data-save-formula="${scope.key}">保存规则</button>
         <button class="btn btn-sm" type="button" data-reset-formula="${scope.key}">恢复默认</button>
         <span class="spacer"></span>
-        <span class="hint">金额保留 ${formula.amount_decimals} 位小数</span>
+        <span class="hint" data-decimals>金额保留 ${formula.amount_decimals} 位小数</span>
       </div>
     </div>
   `;
@@ -2489,7 +2886,7 @@ function dictColumnHtml(kind: DictKind, meta: MetaData) {
         }
       </div>
       <div class="inline-add">
-        <input type="text" id="new-${kind}" placeholder="新增${esc(label)}" />
+        <input type="text" id="new-${kind}" aria-label="新增${esc(label)}" placeholder="新增${esc(label)}" />
         <button class="btn btn-sm" type="button" data-add-dict="${kind}">添加</button>
       </div>
     </div>
@@ -2584,20 +2981,20 @@ function renderPriceTable() {
   if (!wrap || !prices) return;
 
   wrap.innerHTML = prices.length
-    ? `<div class="table-wrap">
-        <table class="table">
-          <thead><tr><th>表</th><th>客户名称</th><th>车型</th><th class="num">单价</th><th>备注</th><th class="num">操作</th></tr></thead>
+    ? `<div class="table-wrap stack-wrap">
+        <table class="table stack-mobile">
+          <thead><tr><th>出车类型</th><th>客户名称</th><th>车型</th><th class="num">单价（元/方）</th><th>备注</th><th class="num">操作</th></tr></thead>
           <tbody>
             ${prices
               .map(
                 (price) => `
               <tr>
-                <td>${price.scope === "pump" ? "泵车" : "搅拌车"}</td>
-                <td>${esc(price.customer_name)}</td>
-                <td>${esc(price.truck_model)}</td>
-                <td class="num strong">${fmt(price.price)}</td>
-                <td class="muted">${esc(price.note) || "—"}</td>
-                <td><div class="row-actions"><button class="btn btn-sm btn-danger" type="button" data-del-price="${price.id}">删除</button></div></td>
+                <td data-label="类型">${price.scope === "pump" ? "泵车" : "搅拌车"}</td>
+                <td data-label="客户">${price.customer_name === "*" ? "全部客户" : esc(price.customer_name)}</td>
+                <td data-label="车型">${price.truck_model === "*" ? "全部车型" : esc(price.truck_model)}</td>
+                <td data-label="元/方" class="num strong">${fmt(price.price)}</td>
+                <td data-label="备注" class="muted wrap">${esc(price.note) || "—"}</td>
+                <td><div class="row-actions"><button class="btn btn-sm btn-ghost" type="button" data-del-price="${price.id}">移除</button></div></td>
               </tr>`,
               )
               .join("")}
@@ -2611,6 +3008,13 @@ function renderPriceTable() {
 
 const viewConfig = requiredElement("#view-config");
 let lastFormulaInput: HTMLInputElement | null = null;
+
+viewConfig.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing && closest(event.target, ".inline-add input")) {
+    event.preventDefault();
+    closest(event.target, ".inline-add")?.querySelector<HTMLButtonElement>("button")?.click();
+  }
+});
 
 viewConfig.addEventListener("click", async (event) => {
   const section = closest(event.target, "[data-open-settings]")?.dataset.openSettings;
@@ -2632,7 +3036,8 @@ viewConfig.addEventListener("click", async (event) => {
 
   const delId = closest(event.target, "[data-del-dict]")?.dataset.delDict;
   if (delId) {
-    if (!window.confirm("删除这个选项？已录入的记录不受影响。")) return;
+    const label = closest(event.target, ".chip")?.firstChild?.textContent || "";
+    if (!window.confirm(`从候选项中移除「${label}」？已录入的记录不受影响。`)) return;
     const column = closest(event.target, ".dict-column");
     const kind = column?.dataset.kind;
     try {
@@ -2663,6 +3068,7 @@ viewConfig.addEventListener("click", async (event) => {
       state.meta = await api<MetaData>("/api/meta");
       const saved = $(`[data-saved="${saveScope}"]`);
       if (saved) saved.textContent = state.meta.formulas[saveScope].amount_formula;
+      requiredElement("[data-decimals]", card).textContent = `金额保留 ${state.meta.formulas[saveScope].amount_decimals} 位小数`;
       toast("规则已保存");
       computePreview(saveScope);
     } catch (error) {
@@ -2698,7 +3104,12 @@ viewConfig.addEventListener("click", async (event) => {
 
   const delPrice = closest(event.target, "[data-del-price]")?.dataset.delPrice;
   if (delPrice) {
-    if (!window.confirm("删除这条单价？")) return;
+    const price = state.meta?.prices.find(item => String(item.id) === delPrice);
+    if (!price) return;
+    const target = [price.scope === "pump" ? "泵车" : "搅拌车",
+      price.customer_name === "*" ? "全部客户" : price.customer_name,
+      price.truck_model === "*" ? "全部车型" : price.truck_model].join(" · ");
+    if (!window.confirm(`确认移除单价？\n${target} · ${fmt(price.price)} 元/方\n使用该单价的历史记录可能会重新计价。`)) return;
     try {
       await api(`/api/prices/${delPrice}`, { method: "DELETE" });
       toast("已删除");
@@ -2768,8 +3179,8 @@ viewConfig.addEventListener("submit", async (event) => {
   try {
     await api("/api/prices", { method: "POST", body });
     toast("单价已保存");
-    requiredElement<HTMLInputElement>("#p-price").value = "";
-    requiredElement<HTMLInputElement>("#p-note").value = "";
+    requiredElement<HTMLFormElement>("#price-form").reset();
+    requiredElement<HTMLSelectElement>("#p-scope").value = body.scope;
     state.meta = await api<MetaData>("/api/meta");
     renderPriceTable();
   } catch (error) {

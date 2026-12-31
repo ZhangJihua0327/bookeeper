@@ -1,0 +1,229 @@
+/* 看板：查询和已生效条件始终可见，自定义范围与分类按需展开。 */
+#view-board .stack { gap: 12px; }
+#view-board .board-filters { padding: 12px 14px 8px; }
+.board-toolbar {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  gap: 8px;
+  align-items: stretch;
+}
+
+#quick-dates button { font-size: 13px; padding: 6px 10px; }
+#quick-dates button.is-active { color: var(--brand-strong); font-weight: 650; }
+#filter-form input, #filter-form select { min-width: 0; }
+#filter-toggle[aria-expanded="true"], #calendar-toggle[aria-expanded="true"] {
+  background: var(--brand-soft);
+  color: var(--brand-strong);
+  border-color: var(--brand-line);
+}
+
+.board-chevron {
+  width: 7px;
+  height: 7px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+[aria-expanded="true"] > .board-chevron { transform: translateY(2px) rotate(225deg); }
+
+#filter-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(154px, 1fr)) 0.9fr 1.5fr 1fr;
+  gap: 10px;
+  padding: 12px 0 5px;
+}
+#filter-fields .field { gap: 4px; }
+
+.board-criteria, #filter-summary { display: flex; align-items: center; gap: 5px 8px; }
+.board-criteria { justify-content: space-between; margin-top: 5px; }
+#filter-summary { font-size: 12px; flex-wrap: wrap; overflow-wrap: anywhere; }
+#filter-summary .kpi-range { font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.board-tag {
+  background: var(--brand-soft);
+  color: var(--brand-strong);
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+#filter-reset { color: var(--brand); padding-inline: 7px; }
+#filter-status { margin: 5px 0 3px; }
+
+/* 每个统计块的两列分别显示方量和金额。 */
+#view-board .kpi-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.16fr);
+  align-items: baseline;
+  gap: 4px 8px;
+  padding: 12px 16px 14px;
+  font-variant-numeric: tabular-nums;
+}
+#view-board .kpi-group-head { font-size: 14px; margin: 0; color: var(--ink-2); }
+#view-board .is-accent .kpi-group-head, #view-board .is-accent .board-money { color: var(--brand-strong); }
+#view-board .is-pump .kpi-group-head { color: var(--pump); }
+#view-board .is-mixer .kpi-group-head { color: var(--mixer); }
+#view-board .kpi-skeleton { height: 52px; grid-column: 1 / -1; }
+.board-count, .board-money { text-align: right; }
+.board-count { color: var(--muted); font-size: 12.5px; }
+.board-volume, .board-money {
+  font-size: clamp(16px, 1.48vw, 22px);
+  line-height: 1.35;
+  font-weight: 650;
+  letter-spacing: -0.4px;
+  overflow-wrap: anywhere;
+}
+#view-board .kpi-group small { margin-left: 3px; color: var(--muted); font-size: 12px; font-weight: 500; }
+#view-board .share-bar { position: absolute; bottom: 0; left: 0; right: 0; height: 3px; }
+
+/* 已选日期、翻日、月历 */
+.board-daily .card-head { align-items: center; margin-bottom: 12px; gap: 8px; }
+#detail-desc { font-variant-numeric: tabular-nums; color: var(--ink-2); }
+#detail-desc b { color: var(--brand-strong); }
+.board-date, .board-step { display: flex; gap: 6px; }
+#day-nav .btn, #day-jump { min-height: 36px; font-size: 13px; }
+#calendar-toggle .icon { width: 16px; height: 16px; }
+#board-calendar {
+  align-self: start;
+  width: min(100%, 360px);
+  margin: 0 auto 12px;
+  padding: 10px;
+  background: var(--panel-2);
+  border-radius: 14px;
+  border: 1px solid var(--line);
+}
+.calendar-tools { display: flex; gap: 8px; }
+.calendar-tools button { min-width: 40px; height: 38px; font-size: 22px; line-height: 1; }
+#calendar-month { min-width: 0; text-align: center; font-weight: 600; }
+.calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+  margin: 8px 0;
+  text-align: center;
+}
+.calendar-grid span, .calendar-hint { color: var(--muted); font-size: 12px; }
+.calendar-hint { text-align: center; }
+.calendar-grid button {
+  position: relative;
+  font: inherit;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--brand-strong);
+  background: #e3f5ef;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  min-height: 40px;
+  padding: 0 0 5px;
+  cursor: pointer;
+}
+.calendar-grid button:enabled::after {
+  content: "";
+  background: currentColor;
+  position: absolute;
+  bottom: 4px;
+  left: calc(50% - 2px);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+}
+.calendar-grid button:disabled {
+  font-weight: 400;
+  color: #8492a6;
+  background: transparent;
+  cursor: default;
+}
+.calendar-grid button:enabled:hover, .calendar-grid button[aria-current="date"] { border-color: var(--brand); }
+.calendar-grid button[aria-pressed="true"] { color: white; background: var(--brand); }
+#detail-table, #group-table { min-width: 0; }
+#detail-table .table td:nth-child(2), #detail-table .table td:nth-child(3),
+#group-table .table td:first-child, #view-board .mob-title .badge {
+  max-width: 16em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#detail-table .table td.detail-remark, #detail-table .mob-remark { white-space: pre-wrap; overflow-wrap: anywhere; }
+#detail-table .table td.detail-remark { color: var(--ink-2); }
+
+/* 宽屏打开月历时与明细并排，窄屏在明细上方展开。 */
+@media (min-width: 1180px) {
+  .board-daily {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 12px;
+    align-items: start;
+  }
+  .board-daily .card-head { grid-column: 1 / -1; }
+  #board-calendar { grid-column: 2; grid-row: 2; width: 336px; margin-bottom: 0; }
+  #detail-table { grid-column: 1 / -1; grid-row: 2; }
+  #board-calendar:not([hidden]) + #detail-table { grid-column: 1; }
+}
+@media (max-width: 1199px) {
+  #quick-dates button { padding-inline: 7px; }
+  .board-toolbar .btn { padding-inline: 10px; }
+  #view-board .kpi-group { padding-inline: 12px; }
+}
+@media (max-width: 850px) {
+  .board-toolbar { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+  #quick-dates { display: flex; grid-column: 1 / -1; }
+  #quick-dates button { flex: 1 0 auto; }
+}
+@media (max-width: 720px) {
+  #view-board .stack { gap: 10px; }
+  #view-board .board-daily { padding: 11px; }
+  #view-board .board-filters { padding: 8px 9px 4px; }
+  #view-board .board-toolbar { gap: 6px; }
+  #quick-dates { gap: 2px; }
+  #quick-dates button { font-size: 12px; padding: 6px 3px; min-height: 34px; }
+  .board-toolbar .btn { min-height: 38px; padding-inline: 9px; }
+  #export-btn span { display: none; }
+  #f-q { padding: 7px 8px; font-size: 16px; }
+  #f-q::placeholder { font-size: 13px; }
+  #filter-fields { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+  #filter-fields .field { grid-column: span 2; }
+  #filter-fields .field:nth-child(-n+2) { grid-column: span 3; }
+  #filter-fields input, #filter-fields select { padding-inline: 5px; min-height: 38px; }
+  #filter-summary .kpi-range { font-size: 12px; }
+  .board-criteria { margin-top: 2px; gap: 4px; }
+  #filter-reset { padding-inline: 4px; min-height: 33px; }
+
+  #view-board .kpi-grid {
+    grid-template-columns: 1fr;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    gap: 0;
+    overflow: hidden;
+    box-shadow: var(--shadow);
+  }
+  #view-board .kpi-group {
+    grid-template-columns: 46px minmax(0, 0.7fr) minmax(0, 1.2fr) minmax(0, 1.4fr);
+    gap: 4px;
+    padding: 7px 10px;
+    border-radius: 0;
+    border: 0;
+    box-shadow: none;
+  }
+  #view-board .kpi-group + .kpi-group { border-top: 1px solid var(--line); }
+  #view-board .kpi-group-head { font-size: 13px; }
+  #view-board .kpi-skeleton { height: 20px; }
+  #view-board .share-bar { display: none; }
+  .board-count { font-size: 12px; overflow-wrap: anywhere; }
+  .board-volume, .board-money { text-align: right; font-size: clamp(12px, 3.6vw, 15px); letter-spacing: -0.2px; }
+  #view-board .kpi-group small { font-size: 11px; margin-left: 1px; }
+  #day-nav { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .board-date, .board-step { min-width: 0; }
+  #day-jump { flex: 1; min-width: 0; }
+  #day-nav #calendar-toggle { flex: 0 0 auto; padding-inline: 16px; }
+  #view-board .mob-sub { white-space: normal; overflow-wrap: anywhere; }
+  #view-board .mob-title .badge { max-width: 100%; }
+  #view-board .mob-row { min-width: 0; }
+  #view-board .card-head .spacer { display: none; }
+  #view-board .card-head { justify-content: space-between; }
+}
+@media (max-width: 360px) {
+  #view-board .kpi-group { padding-inline: 7px; }
+  #view-board .board-daily { padding: 9px; }
+  .board-toolbar .btn { padding-inline: 7px; }
+  #quick-dates button { padding-inline: 2px; }
+  #day-nav .btn { font-size: 12px; }
+  #filter-fields .field { grid-column: span 3; }
+  #filter-fields .field:nth-child(4) { grid-column: span 6; }
+}
