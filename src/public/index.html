@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/board.css" />
     <link rel="stylesheet" href="/entry.css" />
+    <link rel="stylesheet" href="/pricing.css" />
   </head>
   <body>
     <div id="login" class="login hidden">
@@ -87,6 +88,16 @@
       </div>
     </div>
 
+    <dialog id="amount-dialog" aria-labelledby="amount-title">
+      <form method="dialog">
+        <button class="btn btn-sm btn-ghost" autofocus aria-label="关闭计价过程">关闭</button>
+      </form>
+      <div class="amount-caption">计价过程</div>
+      <h2 id="amount-title"></h2>
+      <p id="amount-subtitle"></p>
+      <p id="amount-steps"></p>
+      <strong id="amount-value"></strong>
+    </dialog>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
     <script type="module" src="/app.js"></script>

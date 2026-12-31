@@ -386,7 +386,10 @@ test("静态页面、编译后的脚本和样式可访问", async () => {
   assert.match(script.text, /function boot\(/);
 
   const sheets = [...res.text.matchAll(/<link rel="stylesheet" href="(\/[^"]+\.css)"/g)].map((m) => m[1]);
-  assert.deepEqual(sheets, ["/styles.css", "/board.css", "/entry.css"]);
+  assert.deepEqual(sheets, ["/styles.css", "/board.css", "/entry.css", "/pricing.css"]);
+  const pricing = await request("/pricing.js", { auth: false });
+  assert.equal(pricing.status, 200);
+  assert.match(pricing.text, /export function mountPricing/);
   for (const path of sheets) {
     const stylesheet = await request(path, { auth: false });
     assert.equal(stylesheet.status, 200, path);

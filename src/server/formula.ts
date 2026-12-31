@@ -245,6 +245,21 @@ export function parseFormula(source: unknown) {
   return ast;
 }
 
+/** 和求值使用同一语法，兼容全角标点，忽略文本常量中的“单价”。 */
+export function usesPrice(expression: string) {
+  function readsPrice(node: Expression): boolean {
+    switch (node.type) {
+      case "variable": return node.name === "单价";
+      case "call": return node.name === "单价" || node.name.toLowerCase() === "price" || node.args.some(readsPrice);
+      case "binary": return readsPrice(node.left) || readsPrice(node.right);
+      case "unary": return readsPrice(node.argument);
+      default: return false;
+    }
+  }
+  try { return readsPrice(parseFormula(expression)); }
+  catch { return false; } // 旧配置即使有语法错误，仍需能打开配置页修复。
+}
+
 function toNumber(value: FormulaValue, label: string) {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) throw new FormulaError(`“${label}”不是有效数字`);
@@ -374,6 +389,12 @@ export function evaluateAst(node: Expression, context: FormulaContext): FormulaV
           node.pos,
         );
       }
+      // 只计算命中的分支。另一分支缺单价或无法解析备注时不应干扰本行。
+      if (fn === FUNCTIONS.if || fn === FUNCTIONS.如果) {
+        const condition = node.args[0] && evaluateAst(node.args[0], context);
+        const selected = node.args[condition ? 1 : 2];
+        return selected ? evaluateAst(selected, context) : 0;
+      }
       const args = node.args.map((argument) => evaluateAst(argument, context));
       return fn(context, args);
     }
@@ -443,6 +464,74 @@ const FUNCTIONS: Record<string, (context: FormulaContext, args: FormulaValue[]) 
 
 export const FORMULA_VARIABLES = ["日期", "车型", "客户名称", "方量", "备注", "单价"];
 
+// 与执行器的缺省值一致，例如 if 可省略否则值，round 可省略小数位数。
+const ARG_COUNTS: Record<string, [number, number]> = {
+  单价: [0, 2], price: [0, 2],
+  算式: [1, 1], calc: [1, 1],
+  round: [1, 2], 四舍五入: [1, 2],
+  abs: [1, 1], 绝对值: [1, 1],
+  if: [2, 3], 如果: [2, 3],
+  max: [1, Infinity], 最大: [1, Infinity],
+  min: [1, Infinity], 最小: [1, Infinity],
+  sum: [1, Infinity], 合计: [1, Infinity],
+};
+
+/** 保存计价规则前检查整棵语法树，不依赖某一条试算数据走到哪个分支。 */
+export function validatePricingFormula(expression: string): void {
+  // 普通试算允许文本拼接，计价结果必须是数字。保留运算中的布尔转 0/1。
+  function check(node: Expression, use: "result" | "operand" | "any"): void {
+    switch (node.type) {
+      case "number":
+        if (!Number.isFinite(node.value)) throw new FormulaError("数字超出可计算范围");
+        return;
+      case "string":
+        if (use !== "any" && (!node.value.trim() || !Number.isFinite(Number(node.value)))) {
+          throw new FormulaError(`计价公式需要数字，不能直接使用文本“${node.value}”`);
+        }
+        return;
+      case "variable":
+        if (!FORMULA_VARIABLES.includes(node.name)) {
+          throw new FormulaError(`未知的列或变量“${node.name}”，可用：${FORMULA_VARIABLES.join("、")}`, node.pos);
+        }
+        if (use !== "any" && node.name !== "方量" && node.name !== "单价") {
+          throw new FormulaError(`计价公式需要数字，不能直接使用文本列“${node.name}”`, node.pos);
+        }
+        return;
+      case "call": {
+        const name = node.name.toLowerCase();
+        if (!Object.hasOwn(ARG_COUNTS, name)) throw new FormulaError(`未知函数“${node.name}”`, node.pos);
+        const [min, max] = ARG_COUNTS[name];
+        if (node.args.length < min || node.args.length > max) {
+          const count = min === max ? min : max === Infinity ? `至少 ${min}` : `${min} 到 ${max}`;
+          throw new FormulaError(`${node.name} 需要 ${count} 个参数，实际传入 ${node.args.length} 个`, node.pos);
+        }
+        if (name === "if" || name === "如果") {
+          check(node.args[0], "any");
+          for (const branch of node.args.slice(1)) check(branch, use);
+        } else {
+          const acceptsText = ["单价", "price", "算式", "calc"].includes(name);
+          for (const arg of node.args) check(arg, acceptsText ? "any" : "operand");
+        }
+        return;
+      }
+      case "unary":
+        check(node.argument, node.op === "!" ? "any" : "operand");
+        if (node.op !== "!") return;
+        break;
+      case "binary": {
+        const arithmetic = ["+", "-", "*", "/", "%"].includes(node.op);
+        const operand = arithmetic && !(node.op === "+" && use === "any") ? "operand" : "any";
+        check(node.left, operand);
+        check(node.right, operand);
+        if (arithmetic) return;
+        break;
+      }
+    }
+    if (use === "result") throw new FormulaError("计价结果必须是数字，请用 if 把判断条件转换为数值");
+  }
+  check(parseFormula(expression), "result");
+}
+
 export const FORMULA_FUNCTIONS = [
   { name: "单价()", syntax: "单价(客户名称, 车型)", description: "按配置的单价表取价，不填参数则用当前行的客户和车型" },
   { name: "算式()", syntax: "算式(备注)", description: "把备注里的“12*2+11”这类算式求和" },
@@ -465,11 +554,17 @@ export function evaluateRemarkExpression(raw: unknown) {
   let used = 0;
 
   for (const line of text.split(/\r?\n/)) {
-    let segment = line.trim();
+    const ambiguous = () => ({ value: 0, error: `“${line.trim()}”中的方量有歧义，请分行填写或用加号（+）连接算式` });
+    // 兼容“甲：8×2 + 乙：8×2”。多段未分隔的司机标记不可截掉前面的算式。
+    let segment = line.trim().replace(/([+＋])\s*\p{Script=Han}+\s*[:：]/gu, "$1");
     if (!segment) continue;
 
-    const separator = Math.max(segment.indexOf("："), segment.indexOf(":"));
-    if (separator >= 0) segment = segment.slice(separator + 1).trim();
+    const separator = segment.search(/[:：]/);
+    if (separator >= 0) {
+      if (/[+＋*×÷/]/.test(segment.slice(0, separator))) return ambiguous();
+      segment = segment.slice(separator + 1).trim();
+      if (/[:：]/.test(segment)) return ambiguous();
+    }
     if (!segment) continue;
 
     const normalized = segment
@@ -482,8 +577,9 @@ export function evaluateRemarkExpression(raw: unknown) {
 
     let result = evaluateArithmetic(normalized);
     if (result === null) {
-      // 台账常写成「12×2 姜」这种带司机姓氏的形式，去掉中文再算一次
-      const stripped = normalized.replace(/[\u4e00-\u9fa5]+/g, "");
+      // 允许算式末尾带司机名，禁止去掉汉字后把两段数字拼接成一个数。
+      if (/[\d.)）]\p{Script=Han}+(?=[\d.(（])/u.test(normalized)) return ambiguous();
+      const stripped = normalized.replace(/\p{Script=Han}+/gu, "");
       if (stripped && stripped !== normalized) result = evaluateArithmetic(stripped);
     }
     if (result === null) return { value: 0, error: `无法识别的方量算式“${segment}”` };

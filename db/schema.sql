@@ -51,3 +51,15 @@ CREATE TABLE IF NOT EXISTS records (
   KEY idx_model (truck_model),
   KEY idx_date (entry_date)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE IF NOT EXISTS pricing_versions (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  scope VARCHAR(16) NOT NULL COMMENT 'pump / mixer',
+  previous_id INT UNSIGNED NOT NULL COMMENT '同类型上一版的 id，首版为 0',
+  effective_from DATE NOT NULL,
+  plan_json LONGTEXT NOT NULL CHECK (JSON_VALID(plan_json)),
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_pricing_previous (scope, previous_id),
+  KEY idx_pricing_scope_id (scope, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;

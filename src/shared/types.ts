@@ -34,6 +34,7 @@ export interface DecoratedRecord extends LedgerRecord {
   unit_price: number;
   price_missing: boolean;
   amount_error: string;
+  amount_detail?: string;
 }
 
 export type RecordField = Exclude<keyof RecordInput, "scope" | "amount_override">;
@@ -104,6 +105,43 @@ export interface FormulaSettings {
   amount_decimals: number;
 }
 
+export interface PricingException {
+  customer: string;
+  from: string;
+  rate: number | null;
+  minimum: number | null;
+}
+
+export type PricingPlan = {
+  mode: "standard";
+  rate: number;
+  minimum: number;
+  exceptions: PricingException[];
+  amount_decimals: number;
+  volume_formula: string;
+} | ({ mode: "formula"; prices?: UnitPrice[] } & FormulaSettings);
+
+export interface PricingVersion {
+  id: number;
+  scope: Scope;
+  effective_from: string;
+  plan: PricingPlan;
+}
+
+export interface PricingPreview {
+  token: string;
+  end_before: string | null;
+  affected: number;
+  changed: number;
+  manual: number;
+  zero_volume: number;
+  before: number;
+  after: number;
+  delta: number;
+  examples: { id: number; date: string; customer: string; volume: number; before: number; after: number }[];
+  sample?: { before: number | null; before_volume?: number; after: number; detail: string; volume: number; error: string };
+}
+
 export type FormulaInput = Omit<FormulaSettings, "amount_decimals"> & { scope: Scope; amount_decimals?: number };
 export type Formulas = Record<Scope, FormulaSettings>;
 export type FormulaValue = number | string | boolean | null | undefined;
@@ -139,6 +177,7 @@ export interface LunarYear {
 }
 
 export interface MetaData {
+  pricing: { base: Record<Scope, PricingPlan>; versions: PricingVersion[] };
   scopes: ScopeDefinition[];
   dictKinds: Record<DictKind, { label: string; scopes: Scope[] }>;
   dicts: Record<DictKind, DictOption[]>;

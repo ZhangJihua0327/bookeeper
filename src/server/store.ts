@@ -6,7 +6,7 @@
 import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import type {
   DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput, PriceMatch,
-  RecordFilters, RecordInput, Scope, UnitPrice,
+  PricingPlan, PricingVersion, RecordFilters, RecordInput, Scope, UnitPrice,
 } from "../shared/types.js";
 import type { LedgerStore, BatchRecordItem } from "./ledger-store.js";
 
@@ -19,6 +19,7 @@ type RecordRow = Omit<LedgerRecord, "entry_date" | "volume" | "amount_override">
 };
 
 type PriceRow = Omit<UnitPrice, "price"> & { price: number | string };
+type PricingVersionRow = { id: number; scope: Scope; effective_from: string | Date; plan_json: string };
 
 const PRICE_CACHE_TTL_MS = 5000;
 
@@ -135,6 +136,48 @@ export class MysqlStore implements LedgerStore {
     const result = await this.execute("DELETE FROM unit_prices WHERE id = ?", [id]);
     this.invalidatePrices();
     return result.affectedRows > 0;
+  }
+
+  async listPricingVersions(): Promise<PricingVersion[]> {
+    const rows = await this.query<PricingVersionRow>(
+      "SELECT id, scope, effective_from, plan_json FROM pricing_versions ORDER BY id ASC",
+    );
+    return rows.map((row) => ({
+      id: Number(row.id),
+      scope: row.scope,
+      effective_from: formatDate(row.effective_from),
+      plan: JSON.parse(row.plan_json) as PricingPlan,
+    }));
+  }
+
+  async appendPricingVersion({ scope, effective_from, plan }: Omit<PricingVersion, "id">, expectedId: number) {
+    const snapshot = JSON.stringify(plan);
+    const connection = await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [rows] = await connection.query<RowDataPacket[]>(
+        "SELECT id FROM pricing_versions WHERE scope = ? ORDER BY id DESC LIMIT 1",
+        [scope],
+      );
+      if (Number(rows[0]?.id ?? 0) !== expectedId) {
+        await connection.rollback();
+        return null;
+      }
+      // 两个事务可能读到相同的上一版。唯一键 (scope, previous_id) 保证只有一个能追加，
+      // 同样覆盖尚没有任何记录可锁的首次发布。生效日期相同也允许按新版本修订。
+      const [result] = await connection.query<ResultSetHeader>(
+        "INSERT INTO pricing_versions (scope, previous_id, effective_from, plan_json) VALUES (?, ?, ?, ?)",
+        [scope, expectedId, effective_from, snapshot],
+      );
+      await connection.commit();
+      return { id: result.insertId, scope, effective_from, plan: JSON.parse(snapshot) as PricingPlan };
+    } catch (error) {
+      await connection.rollback();
+      if ((error as NodeJS.ErrnoException).code === "ER_DUP_ENTRY") return null;
+      throw error;
+    } finally {
+      connection.release();
+    }
   }
 
   async getFormulas() {

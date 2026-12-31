@@ -1,5 +1,5 @@
 import type {
-  DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput,
+  DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput, PricingVersion,
   RecordFilters, RecordInput, UnitPrice,
 } from "../shared/types.js";
 
@@ -20,6 +20,9 @@ export interface LedgerStore {
   listPrices(): Promise<UnitPrice[]>;
   savePrice(input: PriceInput): Promise<Pick<UnitPrice, "id"> | null>;
   deletePrice(id: number): Promise<boolean>;
+  listPricingVersions(): Promise<PricingVersion[]>;
+  /** 比对同类型最新发布的 id（首版为 0）。有其他人先发布则返回 null。 */
+  appendPricingVersion(input: Omit<PricingVersion, "id">, expectedId: number): Promise<PricingVersion | null>;
   getFormulas(): Promise<Partial<Formulas>>;
   saveFormula(input: FormulaInput): Promise<unknown>;
   listRecords(filter?: RecordFilters): Promise<LedgerRecord[]>;

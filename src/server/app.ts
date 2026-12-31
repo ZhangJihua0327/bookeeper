@@ -15,12 +15,18 @@ import {
   verifySession,
 } from "./auth.js";
 import {
-  computeAmount,
+  validatePricingFormula,
   evaluateFormula,
   FORMULA_FUNCTIONS,
   FORMULA_VARIABLES,
-  parseFormula,
+  usesPrice,
+  roundNumber,
 } from "./formula.js";
+import {
+  basePlans, deriveVolume, isValidDateText, previewChange, priceWithContext, PricingError, quote, versionOn,
+  type PricingContext,
+} from "./pricing.js";
+export { isValidDateText } from "./pricing.js";
 import { buildPriceIndex } from "./prices.js";
 import { lunarYearInfo } from "./lunar.js";
 import { sortRecords } from "./order.js";
@@ -83,10 +89,19 @@ interface ApiOptions {
   config: AppConfig;
   logger: Logger;
   limiter: ReturnType<typeof createLoginLimiter>;
+  enqueueWrite: (task: () => Promise<void>) => Promise<void>;
 }
 
 export function createApp({ store, config, logger = console }: AppOptions) {
   const limiter = createLoginLimiter();
+  // 单进程部署。串行执行账单和计价写入，避免重新核价到写库之间插入另一笔变更。
+  // 请求体解析和只读试算不占用队列，单次失败不阻塞后续保存。
+  let tail = Promise.resolve();
+  function enqueueWrite(task: () => Promise<void>) {
+    const pending = tail.then(task);
+    tail = pending.catch(() => {});
+    return pending;
+  }
 
   return async function handle(request: IncomingMessage, response: ServerResponse) {
     const url = new URL(request.url || "/", "http://localhost");
@@ -99,8 +114,12 @@ export function createApp({ store, config, logger = console }: AppOptions) {
         return;
       }
 
-      await handleApi({ request, response, url, path, method, store, config, logger, limiter });
+      await handleApi({ request, response, url, path, method, store, config, logger, limiter, enqueueWrite });
     } catch (error) {
+      if (error instanceof PricingError) {
+        json(response, 400, { ok: false, error: error.message, code: "invalid_pricing" });
+        return;
+      }
       if (error instanceof HttpError) {
         json(response, error.status, { ok: false, error: error.message, code: error.code });
         return;
@@ -115,7 +134,7 @@ export function createApp({ store, config, logger = console }: AppOptions) {
   };
 }
 
-async function handleApi({ request, response, url, path, method, store, config, logger, limiter }: ApiOptions) {
+async function handleApi({ request, response, url, path, method, store, config, logger, limiter, enqueueWrite }: ApiOptions) {
   // ---------- 公开接口 ----------
   if (method === "GET" && path === "/api/health") {
     const dbOk = await store.ping().catch(() => false);
@@ -166,10 +185,11 @@ async function handleApi({ request, response, url, path, method, store, config, 
   }
 
   if (method === "GET" && path === "/api/meta") {
-    const [dicts, formulas, prices] = await Promise.all([
+    const [dicts, formulas, prices, versions] = await Promise.all([
       store.listDicts(),
       store.getFormulas(),
       store.listPrices(),
+      store.listPricingVersions(),
     ]);
     const grouped: MetaData["dicts"] = { customer: [], truck_model: [] };
     for (const item of dicts) {
@@ -177,11 +197,10 @@ async function handleApi({ request, response, url, path, method, store, config, 
         grouped[item.kind].push({ id: item.id, label: item.label, scope: item.scope, sort_order: item.sort_order });
       }
     }
-    const priceIndex = buildPriceIndex(prices);
     const mergedFormulas = { ...DEFAULT_FORMULAS, ...formulas };
-    // 公式里不出现「单价」时，单价表对金额没有影响，不要再用“金额会变成 0”吓唬用户
-    const usesPrice = SCOPE_KEYS.some((key) => String(mergedFormulas[key]?.amount_formula || "").includes("单价"));
     const today = todayInZone(config.timeZone);
+    const base = basePlans(mergedFormulas);
+    const status = priceStatus({ base, versions, priceIndex: buildPriceIndex(prices) }, today);
 
     json(response, 200, {
       ok: true,
@@ -194,11 +213,12 @@ async function handleApi({ request, response, url, path, method, store, config, 
         })),
         dictKinds: DICT_KINDS,
         dicts: grouped,
+        pricing: { base, versions },
         formulas: mergedFormulas,
         formulaDefaults: DEFAULT_FORMULAS,
-        usesPrice,
+        usesPrice: status.usesPrice,
         prices,
-        priceConfigured: !usesPrice || SCOPE_KEYS.some((key) => priceIndex.hasPositive(key)),
+        priceConfigured: status.priceConfigured,
         variables: FORMULA_VARIABLES,
         functions: FORMULA_FUNCTIONS,
         today,
@@ -212,7 +232,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
   if (method === "GET" && path === "/api/records") {
     const filters = readFilters(url);
     const context = await loadContext(store, filters);
-    const rows = context.records.map((row) => decorate(row, context.formulas, context.priceIndex));
+    const rows = context.records.map((row) => priceWithContext(row, context));
     json(response, 200, { ok: true, data: { rows, total: rows.length } });
     return;
   }
@@ -220,15 +240,15 @@ async function handleApi({ request, response, url, path, method, store, config, 
   if (method === "GET" && path === "/api/dashboard") {
     const filters = readFilters(url, { allByDefault: true });
     const context = await loadContext(store, filters);
-    const rows = context.records.map((row) => decorate(row, context.formulas, context.priceIndex));
-    json(response, 200, { ok: true, data: buildDashboard(rows, context) });
+    const rows = context.records.map((row) => priceWithContext(row, context));
+    json(response, 200, { ok: true, data: buildDashboard(rows, context, todayInZone(config.timeZone)) });
     return;
   }
 
   if (method === "GET" && path === "/api/export.csv") {
     const filters = readFilters(url, { allByDefault: true });
     const context = await loadContext(store, filters);
-    const rows = context.records.map((row) => decorate(row, context.formulas, context.priceIndex));
+    const rows = context.records.map((row) => priceWithContext(row, context));
     const csv = buildCsv(rows);
     response.writeHead(200, {
       "Content-Type": "text/csv; charset=utf-8",
@@ -281,96 +301,26 @@ async function handleApi({ request, response, url, path, method, store, config, 
     return;
   }
 
-  if (method === "POST" && path === "/api/records") {
-    const body = await readJson(request);
-    const formulas = await store.getFormulas();
-    const data = normalizeRecordInput(body, { ...DEFAULT_FORMULAS, ...formulas });
-    const created = await store.createRecord(data);
-    if (!created) throw new Error("无法读取新增记录");
-    const context = await loadContext(store, { scope: created.scope, limit: 1 });
-    const decorated = decorate(created, context.formulas, context.priceIndex);
-    json(response, 201, { ok: true, data: decorated });
-    return;
-  }
-
-  /**
-   * 批量录入：先把每一行都校验一遍，全部通过才在同一个事务里写库。
-   * 有一行不合格 → 400 + 每行的问题，库里一条都不会多。
-   */
-  if (method === "POST" && path === "/api/records/batch") {
-    const body = await readJson(request);
-    const rows = Array.isArray(body.rows) ? body.rows : null;
-    if (!rows) throw new HttpError(400, "批量保存要传 { rows: [...] }");
-    if (!rows.length) throw new HttpError(400, "没有要保存的记录");
-    if (rows.length > 200) throw new HttpError(400, "一次最多保存 200 条");
-
-    const formulas = { ...DEFAULT_FORMULAS, ...(await store.getFormulas()) };
-    const items: BatchRecordItem[] = [];
-    const seenIds = new Set<number>();
-    const problems: { index: number; error: string }[] = [];
-
-    rows.forEach((raw, index) => {
-      const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  if (method === "POST" && path === "/api/pricing/quote") {
+    const body = await readJson(request, 1024 * 1024);
+    if (!Array.isArray(body.rows) || body.rows.length < 1 || body.rows.length > 200) {
+      throw new HttpError(400, "请一次试算 1 至 200 条记录");
+    }
+    const pricing = await loadPricing(store);
+    const rows = body.rows.map(raw => {
       try {
-        const empty = row.id === undefined || row.id === null || row.id === "";
-        const id = empty ? null : Number(row.id);
-        if (id !== null && (!Number.isInteger(id) || id <= 0)) throw new HttpError(400, "记录编号不正确");
-        if (id !== null) {
-          if (seenIds.has(id)) throw new HttpError(400, `同一批次不能重复修改记录 #${id}`);
-          seenIds.add(id);
-        }
-        items.push({ id, data: normalizeRecordInput(row, formulas) });
+        if (!raw || !isScope(raw.scope)) throw new PricingError("出车类型无效");
+        const row = quote(raw, raw.scope, pricing);
+        return {
+          amount: row.amount, volume: row.volume, detail: row.amount_detail,
+          error: row.amount_error || (row.amount < 0 ? "计算金额为负" : ""), missing: row.price_missing,
+        };
       } catch (error) {
-        problems.push({ index, error: error instanceof Error ? error.message : String(error) });
+        return { amount: null, volume: null, error: (error as Error).message };
       }
     });
-
-    if (problems.length) {
-      json(response, 400, {
-        ok: false,
-        error: `第 ${problems[0].index + 1} 行：${problems[0].error}${
-          problems.length > 1 ? `（共 ${problems.length} 行没通过）` : ""
-        }`,
-        code: "batch_invalid",
-        data: { problems },
-      });
-      return;
-    }
-
-    let ids: number[];
-    try {
-      ids = await store.saveRecords(items);
-    } catch (error) {
-      throw new HttpError(400, error instanceof Error ? error.message : String(error));
-    }
-    json(response, 201, { ok: true, data: { saved: ids.length, ids } });
+    json(response, 200, { ok: true, data: { rows } });
     return;
-  }
-
-  const recordMatch = /^\/api\/records\/(\d+)$/.exec(path);
-  if (recordMatch) {
-    const id = Number(recordMatch[1]);
-    if (method === "PUT") {
-      const body = await readJson(request);
-      const existing = await store.getRecord(id);
-      if (!existing) throw new HttpError(404, "记录不存在");
-      const formulas = await store.getFormulas();
-      const data = normalizeRecordInput({ ...body, scope: body.scope || existing.scope }, {
-        ...DEFAULT_FORMULAS,
-        ...formulas,
-      });
-      const updated = await store.updateRecord(id, data);
-      if (!updated) throw new HttpError(404, "记录不存在");
-      const context = await loadContext(store, { scope: updated.scope, limit: 1 });
-      json(response, 200, { ok: true, data: decorate(updated, context.formulas, context.priceIndex) });
-      return;
-    }
-    if (method === "DELETE") {
-      const deleted = await store.deleteRecord(id);
-      if (!deleted) throw new HttpError(404, "记录不存在");
-      json(response, 200, { ok: true, data: { deleted: true } });
-      return;
-    }
   }
 
   if (method === "POST" && path === "/api/evaluate") {
@@ -445,8 +395,128 @@ async function handleApi({ request, response, url, path, method, store, config, 
     }
   }
 
+  const preview = path === "/api/pricing/preview";
+  if (["POST", "PUT", "DELETE"].includes(method) &&
+      (preview || path === "/api/pricing/versions" || path === "/api/formulas" ||
+       /^\/api\/(records|prices)(\/|$)/.test(path))) {
+    const body = method === "DELETE" ? {} : await readJson(request, 1024 * 1024);
+    const run = () => handleLedgerChange({ method, path, store, response }, body);
+    return preview ? run() : enqueueWrite(run);
+  }
+
+  throw new HttpError(404, "接口不存在", "not_found");
+}
+
+async function handleLedgerChange(
+  { method, path, store, response }: Pick<ApiOptions, "method" | "path" | "store" | "response">,
+  body: Record<string, unknown>,
+) {
+  if (method === "POST" && path === "/api/records") {
+    const pricing = await loadPricing(store);
+    const data = normalizeRecordInput(body, pricing.formulas, pricing);
+    const created = await store.createRecord(data);
+    if (!created) throw new Error("无法读取新增记录");
+    const context = await loadContext(store, { scope: created.scope, limit: 1 });
+    const decorated = priceWithContext(created, context);
+    json(response, 201, { ok: true, data: decorated });
+    return;
+  }
+
+  /**
+   * 批量录入：先把每一行都校验一遍，全部通过才在同一个事务里写库。
+   * 有一行不合格 → 400 + 每行的问题，库里一条都不会多。
+   */
+  if (method === "POST" && path === "/api/records/batch") {
+    const rows = Array.isArray(body.rows) ? body.rows : null;
+    if (!rows) throw new HttpError(400, "批量保存要传 { rows: [...] }");
+    if (!rows.length) throw new HttpError(400, "没有要保存的记录");
+    if (rows.length > 200) throw new HttpError(400, "一次最多保存 200 条");
+
+    const pricing = await loadPricing(store);
+    const items: BatchRecordItem[] = [];
+    const seenIds = new Set<number>();
+    const problems: { index: number; error: string }[] = [];
+
+    rows.forEach((raw, index) => {
+      const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      try {
+        const empty = row.id === undefined || row.id === null || row.id === "";
+        const id = empty ? null : Number(row.id);
+        if (id !== null && (!Number.isInteger(id) || id <= 0)) throw new HttpError(400, "记录编号不正确");
+        if (id !== null) {
+          if (seenIds.has(id)) throw new HttpError(400, `同一批次不能重复修改记录 #${id}`);
+          seenIds.add(id);
+        }
+        items.push({ id, data: normalizeRecordInput(row, pricing.formulas, pricing) });
+      } catch (error) {
+        problems.push({ index, error: error instanceof Error ? error.message : String(error) });
+      }
+    });
+
+    if (problems.length) {
+      json(response, 400, {
+        ok: false,
+        error: `第 ${problems[0].index + 1} 行：${problems[0].error}${
+          problems.length > 1 ? `（共 ${problems.length} 行没通过）` : ""
+        }`,
+        code: "batch_invalid",
+        data: { problems },
+      });
+      return;
+    }
+
+    let ids: number[];
+    try {
+      ids = await store.saveRecords(items);
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : String(error));
+    }
+    json(response, 201, { ok: true, data: { saved: ids.length, ids } });
+    return;
+  }
+
+  const recordMatch = /^\/api\/records\/(\d+)$/.exec(path);
+  if (recordMatch) {
+    const id = Number(recordMatch[1]);
+    if (method === "PUT") {
+      const existing = await store.getRecord(id);
+      if (!existing) throw new HttpError(404, "记录不存在");
+      const pricing = await loadPricing(store);
+      const data = normalizeRecordInput({ ...body, scope: body.scope || existing.scope }, pricing.formulas, pricing);
+      const updated = await store.updateRecord(id, data);
+      if (!updated) throw new HttpError(404, "记录不存在");
+      const context = await loadContext(store, { scope: updated.scope, limit: 1 });
+      json(response, 200, { ok: true, data: priceWithContext(updated, context) });
+      return;
+    }
+    if (method === "DELETE") {
+      const deleted = await store.deleteRecord(id);
+      if (!deleted) throw new HttpError(404, "记录不存在");
+      json(response, 200, { ok: true, data: { deleted: true } });
+      return;
+    }
+  }
+
+  if (method === "POST" && (path === "/api/pricing/preview" || path === "/api/pricing/versions")) {
+    const input = body;
+    const scope = String(input.scope ?? "");
+    if (!isScope(scope)) throw new HttpError(400, "出车类型无效");
+    const context = await loadContext(store, { scope, from: dateOnly(String(input.effective_from || "")), limit: null });
+    const { draft, expectedId, preview } = previewChange(scope, input, context, context.records);
+    if (path.endsWith("/preview")) {
+      json(response, 200, { ok: true, data: preview });
+      return;
+    }
+    if (!preview.token || input.token !== preview.token) {
+      throw new HttpError(409, "规则或账单已变动，请重新预览再保存");
+    }
+    const saved = await store.appendPricingVersion(draft, expectedId);
+    if (!saved) throw new HttpError(409, "已有新版本，请刷新配置后重新预览");
+    json(response, 201, { ok: true, data: saved });
+    return;
+  }
+
   if (method === "POST" && path === "/api/prices") {
-    const body = await readJson(request);
     const scope = String(body.scope || "");
     if (!isScope(scope)) throw new HttpError(400, "表类型不正确");
     const price = readPrice(body.price);
@@ -469,7 +539,6 @@ async function handleApi({ request, response, url, path, method, store, config, 
     return;
   }
   if (priceMatch && method === "PUT") {
-    const body = await readJson(request);
     const price = readPrice(body.price);
     const saved = await store.savePrice({
       id: Number(priceMatch[1]),
@@ -484,7 +553,6 @@ async function handleApi({ request, response, url, path, method, store, config, 
   }
 
   if (method === "PUT" && path === "/api/formulas") {
-    const body = await readJson(request);
     const scope = String(body.scope || "");
     if (!isScope(scope)) throw new HttpError(400, "表类型不正确");
 
@@ -498,12 +566,15 @@ async function handleApi({ request, response, url, path, method, store, config, 
       ["金额公式", amountFormula],
     ]) {
       try {
-        parseFormula(formula);
+        validatePricingFormula(formula);
       } catch (error) {
         throw new HttpError(400, `${name}语法错误：${error instanceof Error ? error.message : String(error)}`);
       }
     }
 
+    if ((await store.listPricingVersions()).some(version => version.scope === scope)) {
+      throw new HttpError(409, "已启用按日期计价，请从计价规则发布新版本");
+    }
     const decimals = clampDecimals(body.amount_decimals);
     const saved = await store.saveFormula({
       scope,
@@ -554,59 +625,38 @@ async function serveStatic(response: ServerResponse, path: string, method: strin
 
 // ---------------------------------------------------------------- 数据组装
 
-async function loadContext(store: LedgerStore, filters: RecordFilters) {
-  const [formulas, prices, records] = await Promise.all([
-    store.getFormulas(),
-    store.listPrices(),
-    store.listRecords(filters),
+async function loadPricing(store: LedgerStore) {
+  const [saved, prices, versions] = await Promise.all([
+    store.getFormulas(), store.listPrices(), store.listPricingVersions(),
   ]);
+  const formulas = { ...DEFAULT_FORMULAS, ...saved };
+  return { formulas, base: basePlans(formulas), prices, priceIndex: buildPriceIndex(prices), versions };
+}
 
-  return {
-    formulas: { ...DEFAULT_FORMULAS, ...formulas },
-    prices,
-    priceIndex: buildPriceIndex(prices),
-    // 统一在这里排序：明细、最近记录、CSV 导出顺序一致
-    records: sortRecords(records),
-  };
+async function loadContext(store: LedgerStore, filters: RecordFilters) {
+  const [pricing, records] = await Promise.all([loadPricing(store), store.listRecords(filters)]);
+  return { ...pricing, records: sortRecords(records) };
 }
 
 export function decorate(record: LedgerRecord, formulas: Formulas, priceIndex: ReturnType<typeof buildPriceIndex>): DecoratedRecord {
-  const scope = isScope(record.scope) ? record.scope : "pump";
-  const formula = formulas[scope] || DEFAULT_FORMULAS[scope];
-  const values = toFormulaValues(scope, record);
-  const usesPrice = String(formula.amount_formula).includes("单价");
+  return priceWithContext(record, { base: basePlans(formulas), priceIndex, prices: [], versions: [] });
+}
 
-  const price = priceIndex.resolve(scope, record.customer_name, record.truck_model);
-  values["单价"] = price.price;
+type PriceStatusInput = Pick<PricingContext, "base" | "versions" | "priceIndex">;
 
-  const result = computeAmount(
-    formula.amount_formula,
-    values,
-    (customer, model) => priceIndex.resolve(scope, customer, model),
-    formula.amount_decimals,
-  );
-
-  // 手动金额优先；没填就用公式算出来的默认值
-  const manual =
-    record.amount_override !== null && record.amount_override !== undefined
-      ? Number(record.amount_override)
-      : null;
-
-  return {
-    ...record,
-    scope_label: SCOPES[scope].label,
-    amount: manual === null ? result.amount : round2(manual),
-    amount_formula_value: result.amount,
-    amount_source: manual === null ? "formula" : "manual",
-    unit_price: price.price,
-    price_missing: usesPrice ? price.missing : false,
-    amount_error: result.error,
-  };
+function priceStatus(context: PriceStatusInput, today: string) {
+  const indexes = SCOPE_KEYS.flatMap(scope => {
+    const plan = versionOn(context.versions, scope, today)?.plan ?? context.base[scope];
+    if (plan.mode !== "formula" || (!usesPrice(plan.amount_formula) && !usesPrice(plan.volume_formula))) return [];
+    return [(plan.prices ? buildPriceIndex(plan.prices) : context.priceIndex).hasPositive(scope)];
+  });
+  return { usesPrice: indexes.length > 0, priceConfigured: indexes.every(Boolean) };
 }
 
 export function buildDashboard(
   rows: DecoratedRecord[],
-  context: Pick<Awaited<ReturnType<typeof loadContext>>, "formulas" | "priceIndex">,
+  context: PriceStatusInput,
+  today: string,
 ): DashboardData {
   const kpi = {
     count: rows.length,
@@ -644,7 +694,7 @@ export function buildDashboard(
     kpi: {
       count: kpi.count,
       volume: round3(kpi.volume),
-      amount: round2(kpi.amount),
+      amount: roundNumber(kpi.amount, 4),
       customers: kpi.customers.size,
       avgPrice: kpi.volume > 0 ? round2(kpi.amount / kpi.volume) : 0,
       missingPrices: kpi.missingPrices,
@@ -654,13 +704,13 @@ export function buildDashboard(
       pump: {
         count: byScope.pump.count,
         volume: round3(byScope.pump.volume),
-        amount: round2(byScope.pump.amount),
+        amount: roundNumber(byScope.pump.amount, 4),
         avgPrice: byScope.pump.volume > 0 ? round2(byScope.pump.amount / byScope.pump.volume) : 0,
       },
       mixer: {
         count: byScope.mixer.count,
         volume: round3(byScope.mixer.volume),
-        amount: round2(byScope.mixer.amount),
+        amount: roundNumber(byScope.mixer.amount, 4),
         avgPrice: byScope.mixer.volume > 0 ? round2(byScope.mixer.amount / byScope.mixer.volume) : 0,
       },
     },
@@ -675,9 +725,7 @@ export function buildDashboard(
       scope: groupRows(rows, (row) => row.scope_label || row.scope, "scope"),
     },
     rows,
-    priceConfigured:
-      !SCOPE_KEYS.some((key) => String(context.formulas[key]?.amount_formula || "").includes("单价")) ||
-      SCOPE_KEYS.some((key) => context.priceIndex.hasPositive(key)),
+    priceConfigured: priceStatus(context, today).priceConfigured,
   };
 }
 
@@ -694,7 +742,7 @@ function groupRows(rows: DecoratedRecord[], keyFn: (row: DecoratedRecord) => str
   const list = [...groups.values()].map((item) => ({
     ...item,
     volume: round3(item.volume),
-    amount: round2(item.amount),
+    amount: roundNumber(item.amount, 4),
   }));
   if (order === "date") return list;
   return list.sort((a, b) => b.amount - a.amount || b.volume - a.volume);
@@ -702,7 +750,7 @@ function groupRows(rows: DecoratedRecord[], keyFn: (row: DecoratedRecord) => str
 
 // ---------------------------------------------------------------- 输入处理
 
-export function normalizeRecordInput(body: Record<string, unknown>, formulas: Formulas): RecordInput {
+export function normalizeRecordInput(body: Record<string, unknown>, formulas: Formulas, pricing?: PricingContext): RecordInput {
   const scope = String(body.scope ?? "");
   if (!isScope(scope)) throw new HttpError(400, "表类型不正确");
 
@@ -729,23 +777,18 @@ export function normalizeRecordInput(body: Record<string, unknown>, formulas: Fo
   }
 
   let volume = body.volume === "" || body.volume === null || body.volume === undefined ? NaN : Number(body.volume);
-  if (!Number.isFinite(volume)) {
-    // 方量留空：按“方量公式”从其它列（例如备注里的算式）推导
-    const formula = formulas?.[scope]?.volume_formula;
-    if (formula) {
-      const values = toFormulaValues(scope, { ...data, volume: 0 });
-      values["单价"] = 0;
-      const result = evaluateFormula(formula, values, () => ({ price: 0, missing: true }));
-      if (result.ok && Number.isFinite(Number(result.value)) && Number(result.value) > 0) {
-        volume = Number(result.value);
-      }
+  if (body.volume == null || body.volume === "") {
+    const version = versionOn(pricing?.versions || [], scope, data.entry_date);
+    try {
+      volume = deriveVolume(data, version?.plan ?? (pricing?.base ?? basePlans(formulas))[scope],
+        pricing?.priceIndex ?? buildPriceIndex([]));
+    } catch (error) {
+      const reason = (error as Error).message;
+      errors.push(reason.includes("方量必须大于 0") ? reason : "方量必须大于 0，" + reason);
     }
   }
-  if (!Number.isFinite(volume) || volume <= 0) {
-    errors.push("方量必须大于 0（也可以在备注里写算式，如 12*2+11，由公式自动计算）");
-  } else {
-    data.volume = Math.round(volume * 1000) / 1000;
-  }
+  if (Number.isFinite(volume) && round3(volume) > 0) data.volume = round3(volume);
+  else if (!errors.length) errors.push("方量必须大于 0");
 
   for (const field of scopeDef(scope).fields) {
     if (!field.required) continue;
@@ -754,6 +797,16 @@ export function normalizeRecordInput(body: Record<string, unknown>, formulas: Fo
   }
 
   if (errors.length) throw new HttpError(400, errors.join("；"));
+  if (pricing) {
+    const actual = priceWithContext({ ...data, id: 0 }, pricing);
+    if (actual.amount_error || actual.price_missing || actual.amount < 0) {
+      throw new HttpError(400, actual.amount_error || (actual.price_missing ? "未匹配到单价，请补充单价或手填金额" : "计算金额为负"));
+    }
+    if ((body.expected_amount != null && actual.amount !== body.expected_amount) ||
+        (body.expected_volume != null && data.volume !== body.expected_volume)) {
+      throw new HttpError(409, "计价或方量已变动，请重新核对");
+    }
+  }
   return data;
 }
 
@@ -866,17 +919,6 @@ function json(response: ServerResponse, status: number, payload: unknown) {
 function dateOnly(value: string | null) {
   const text = String(value || "").trim();
   return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : "";
-}
-
-/** 2026-02-30 这种“格式对但日子不存在”的日期要挡掉 */
-export function isValidDateText(value: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const [year, month, day] = value.split("-").map(Number);
-  if (!year || !month || !day) return false;
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return (
-    date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
-  );
 }
 
 function clampDecimals(value: unknown) {

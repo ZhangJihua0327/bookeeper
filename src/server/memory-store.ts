@@ -5,7 +5,7 @@
 import { buildPriceIndex } from "./prices.js";
 
 import type {
-  DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput,
+  DictInput, DictItem, DictPatch, FormulaInput, Formulas, LedgerRecord, PriceInput, PricingVersion,
   RecordFilters, RecordInput, Scope, UnitPrice,
 } from "../shared/types.js";
 import type { LedgerStore, BatchRecordItem } from "./ledger-store.js";
@@ -13,6 +13,7 @@ import type { LedgerStore, BatchRecordItem } from "./ledger-store.js";
 export class MemoryStore implements LedgerStore {
   private dicts: DictItem[] = [];
   private prices: UnitPrice[] = [];
+  private pricingVersions: PricingVersion[] = [];
   private formulas: Partial<Formulas> = {};
   private records: LedgerRecord[] = [];
   private dictId = 1;
@@ -107,6 +108,22 @@ export class MemoryStore implements LedgerStore {
     if (index < 0) return false;
     this.prices.splice(index, 1);
     return true;
+  }
+
+  async listPricingVersions(): Promise<PricingVersion[]> {
+    return structuredClone(this.pricingVersions);
+  }
+
+  async appendPricingVersion({ scope, effective_from, plan }: Omit<PricingVersion, "id">, expectedId: number) {
+    // 检查和追加之间不让出执行权，避免两个请求都通过同一次版本检查。
+    let latest = 0;
+    for (const version of this.pricingVersions) {
+      if (version.scope === scope) latest = version.id;
+    }
+    if (latest !== expectedId) return null;
+    const version = { id: this.pricingVersions.length + 1, scope, effective_from, plan: structuredClone(plan) };
+    this.pricingVersions.push(version);
+    return structuredClone(version);
   }
 
   async getFormulas(): Promise<Partial<Formulas>> {

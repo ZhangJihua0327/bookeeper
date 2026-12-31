@@ -1,7 +1,8 @@
 /* Bookeeper 前端：原生 DOM，无第三方运行时依赖。 */
 
+import { mountPricing } from "./pricing.js";
 import type {
-  DashboardData, DecoratedRecord, DictKind, DictOption, EvaluationData, GroupBy, GroupTotals, MetaData,
+  DashboardData, DecoratedRecord, DictKind, DictOption, GroupBy, GroupTotals, MetaData,
   OcrResult, RecordFilters, RecordsData, Scope, ScopeDefinition, SessionData,
 } from "../shared/types.js";
 
@@ -16,8 +17,6 @@ const BOARD_GROUPS: [GroupBy, string][] = [
 
 type ChartMetric = "volume" | "amount";
 type Filters = Required<Omit<RecordFilters, "limit">> & { quick: string };
-type PreviewSample = { customer: string; model: string; date: string };
-
 interface EntryRow {
   uid: string;
   id: number | null;
@@ -29,6 +28,7 @@ interface EntryRow {
   amount_override: string;
   auto: number | null;
   autoError: string;
+  autoDetail?: string;
   autoVolume: number | null;
   confidence: number | null;
   uncertain: string[];
@@ -55,7 +55,6 @@ interface AppState {
     rows: EntryRow[];
     photo: { dataUrl: string; status: string; busy: boolean };
   };
-  preview: Partial<Record<Scope, PreviewSample>>;
 }
 
 const state: AppState = {
@@ -75,7 +74,6 @@ const state: AppState = {
     rows: [],
     photo: { dataUrl: "", status: "", busy: false },
   },
-  preview: {},
 };
 
 const $ = <T extends HTMLElement = HTMLElement>(selector: string, root: ParentNode = document) =>
@@ -181,6 +179,26 @@ function scopeDef(key: Scope) {
   return state.meta?.scopes.find((scope) => scope.key === key) || state.meta?.scopes[0] || { key, label: key, fields: [] };
 }
 
+function amountButton(row: DecoratedRecord, mobile = false) {
+  const label = row.amount_error ? "公式错误" : fmt(row.amount, 4);
+  return `<button type="button" class="amount-why" data-amount-id="${row.id}"
+    aria-label="查看记录 #${row.id} 的计价过程，${label}">${label}${mobile && !row.amount_error ? "<small>元</small>" : ""}</button>`;
+}
+
+document.addEventListener("click", (event) => {
+  const id = closest(event.target, "[data-amount-id]")?.dataset.amountId;
+  if (!id) return;
+  const rows = state.tab === "board" ? state.dashboard?.rows : state.recent;
+  const record = rows?.find(row => String(row.id) === id);
+  if (!record) return;
+  const dialog = requiredElement<HTMLDialogElement>("#amount-dialog");
+  requiredElement("#amount-title").textContent = `${record.customer_name} · ${record.scope_label}`;
+  requiredElement("#amount-subtitle").textContent = [record.entry_date || "未填日期", record.truck_model, "#" + id].filter(Boolean).join(" · ");
+  requiredElement("#amount-steps").textContent = record.amount_detail || "暂无计算过程";
+  requiredElement("#amount-value").textContent = record.amount_error ? "计价异常" : fmt(record.amount, 4) + " 元";
+  dialog.showModal();
+});
+
 function recordActions(id: number) {
   return `<button class="btn btn-sm" type="button" data-edit="${id}">编辑</button>
     <button type="button" class="btn btn-sm more-toggle" data-more="${id}" aria-label="记录 #${id} 的更多操作" aria-expanded="false">
@@ -238,6 +256,11 @@ window.addEventListener("resize", closeRecordMenu);
 /* ---------------------------------------------------------------- 登录 */
 
 function showLogin() {
+  const dialog = requiredElement<HTMLDialogElement>("#amount-dialog");
+  if (dialog.open) dialog.close();
+  for (const id of ["amount-title", "amount-subtitle", "amount-steps", "amount-value"]) {
+    requiredElement("#" + id).textContent = "";
+  }
   closeRecordMenu();
   closeSuggest();
   document.title = "Bookeeper · 登录";
@@ -277,9 +300,8 @@ requiredElement("#logout-btn").addEventListener("click", async () => {
   state.dashboard = null;
   state.boardInitialized = false;
   state.filters = { scope: "all", from: "", to: "", customer: "", model: "", q: "", quick: "month" };
-  state.preview = {};
   configSection = "names";
-  lastFormulaInput = null;
+  pricingDirty = null;
   selectedDay = "";
   editOrigin = null;
   restoreScroll = null;
@@ -450,6 +472,8 @@ function hasEntryDraft() {
 function resetEntrySession() {
   window.clearTimeout(amountTimer);
   photoObserver?.disconnect();
+  remarkObserver?.disconnect();
+  remarkObserver = undefined;
   releasePhotos(state.entry);
   if (suspendedDraft) releasePhotos(suspendedDraft);
   ++amountToken;
@@ -729,6 +753,8 @@ function showSourcePhoto(index: number) {
 }
 
 function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
+  // HTML 会吞掉 textarea 起始的第一个换行，预留一个以保留原文中的空行。
+  const remark = esc("\n" + row.remark);
   const gallery = entryPhotos();
   const origin = row.fromOcr ? gallery.items.findIndex((item) => item.rows.includes(row.uid)) : -1;
   const scope = scopeDef(row.scope);
@@ -768,9 +794,8 @@ function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
         )}" placeholder="0" />
       </td>
       <td data-label="备注">
-        <input type="text" data-uid="${row.uid}" data-field="remark" value="${esc(
-          String(row.remark).replace(/\r?\n/g, " / "),
-        )}" placeholder="${row.scope === "mixer" ? "算式或说明，如 12×3" : "选填"}" />
+        <textarea class="entry-remark" rows="1" cols="8" data-uid="${row.uid}" data-field="remark"
+          aria-label="第 ${index + 1} 行备注" placeholder="${row.scope === "mixer" ? "算式或说明，如 12×3" : "选填"}">${remark}</textarea>
       </td>
       <td class="num" data-label="金额">
         <div class="amount-cell">
@@ -800,6 +825,29 @@ function rowHtml(row: EntryRow, scopes: ScopeDefinition[], index: number) {
         : ""
     }
   `;
+}
+
+let remarkObserver: ResizeObserver | undefined;
+
+function fitRemark(input: HTMLTextAreaElement) {
+  input.style.height = "auto";
+  if (input.scrollHeight) input.style.height = `${input.scrollHeight + input.offsetHeight - input.clientHeight}px`;
+}
+
+function fitRowRemarks(wrap: HTMLElement) {
+  remarkObserver?.disconnect();
+  const inputs = wrap.querySelectorAll<HTMLTextAreaElement>(".entry-remark");
+  const fit = () => inputs.forEach(fitRemark);
+  fit();
+  // 切换原图分栏也会影响自动折行；只监听宽度变化，避免改高度时反复触发。
+  if (typeof ResizeObserver === "undefined") return;
+  let width = wrap.clientWidth;
+  remarkObserver = new ResizeObserver(() => {
+    if (width === wrap.clientWidth) return;
+    width = wrap.clientWidth;
+    fit();
+  });
+  remarkObserver.observe(wrap);
 }
 
 function renderRows() {
@@ -835,6 +883,7 @@ function renderRows() {
     </div>
   `;
 
+  fitRowRemarks(wrap);
   updateAmountCells();
   updateTotals();
 }
@@ -847,9 +896,9 @@ function updateAmountCells() {
   for (const row of state.entry.rows) {
     const auto = $(`[data-auto="${row.uid}"]`);
     if (auto) {
-      auto.textContent = row.autoError ? "公式错误" : row.auto === null ? "—" : fmt(row.auto);
+      auto.textContent = row.autoError ? "待核对" : row.auto === null ? "—" : fmt(row.auto, 4);
       auto.classList.toggle("is-error", Boolean(row.autoError));
-      if (row.autoError) auto.title = row.autoError;
+      if (row.autoError || row.autoDetail) auto.title = row.autoError || row.autoDetail || "";
       else auto.removeAttribute("title");
     }
     const manual = $(`[data-field="amount_override"][data-uid="${row.uid}"]`);
@@ -881,7 +930,7 @@ function updateTotals() {
   const node = $("#entry-totals");
   if (node) {
     node.innerHTML = count
-      ? `合计 <b>${count}</b> 条 · <b>${fmt(volume, 3)}</b> 方 · <b>${fmt(amount)}</b> 元`
+      ? `合计 <b>${count}</b> 条 · <b>${fmt(volume, 3)}</b> 方 · <b>${fmt(amount, 4)}</b> 元`
       : "";
   }
 
@@ -911,8 +960,8 @@ function confirmSave(summary: { date: string; count: number; volume: number; amo
   tag.textContent = isToday ? "今天" : "不是今天，确认一下";
   dialog.querySelector(".dialog-date")?.classList.toggle("is-off", !isToday);
   requiredElement("#save-dialog-summary").textContent = summary.editing
-    ? `修改 #${state.entry.editingId} · ${state.entry.rows[0].customer_name} · ${fmt(summary.volume, 3)} 方 · ${fmt(summary.amount)} 元`
-    : `${summary.count} 条 · ${fmt(summary.volume, 3)} 方 · ${fmt(summary.amount)} 元${state.entry.photo.dataUrl ? "（未加入草稿的照片不在本批）" : ""}`;
+    ? `修改 #${state.entry.editingId} · ${state.entry.rows[0].customer_name} · ${fmt(summary.volume, 3)} 方 · ${fmt(summary.amount, 4)} 元`
+    : `${summary.count} 条 · ${fmt(summary.volume, 3)} 方 · ${fmt(summary.amount, 4)} 元${state.entry.photo.dataUrl ? "（未加入草稿的照片不在本批）" : ""}`;
 
   const ok = requiredElement<HTMLButtonElement>("#save-dialog-ok");
   const cancel = requiredElement<HTMLButtonElement>("#save-dialog-cancel");
@@ -968,49 +1017,39 @@ async function computeAmounts() {
   if (!meta) return;
   const token = ++amountToken;
 
+  const rows = state.entry.rows.filter(row => !rowIsEmpty(row));
   for (const row of state.entry.rows) {
-    if (rowIsEmpty(row)) {
-      row.auto = null;
-      row.autoError = "";
-      row.autoVolume = null;
-      continue;
-    }
-
-    const formula = meta.formulas[row.scope];
-    const values = {
-      entry_date: state.entry.date || meta.today,
-      customer_name: row.customer_name,
-      truck_model: row.truck_model,
-      remark: row.remark,
-    };
-
+    if (!rowIsEmpty(row)) continue;
+    row.auto = null;
+    row.autoError = "";
+    row.autoVolume = null;
+    row.autoDetail = "";
+  }
+  if (rows.length) {
     try {
-      let volume = String(row.volume).trim() === "" ? null : Number(row.volume);
-      if (!Number.isFinite(volume)) volume = null;
-
-      if (volume === null) {
-        const derived = await api<EvaluationData>("/api/evaluate", {
-          method: "POST",
-          body: { scope: row.scope, expression: formula.volume_formula, ...values },
-        });
-        if (token !== amountToken) return;
-        volume = derived.ok && Number(derived.value) > 0 ? Number(derived.value) : null;
-      }
-
-      const result = await api<EvaluationData>("/api/evaluate", {
-        method: "POST",
-        body: { scope: row.scope, expression: formula.amount_formula, ...values, volume: volume ?? 0 },
-      });
+      const payload = rows.map(row => ({
+        scope: row.scope, entry_date: state.entry.date || meta.today, customer_name: row.customer_name,
+        truck_model: row.truck_model, remark: row.remark, volume: row.volume,
+      }));
+      type Quote = { volume: number | null; amount: number | null; error: string; detail?: string; missing?: boolean };
+      const result = await api<{ rows: Quote[] }>("/api/pricing/quote", { method: "POST", body: { rows: payload } });
       if (token !== amountToken) return;
-
-      row.autoVolume = volume;
-      row.auto = result.ok ? Number(result.value) : null;
-      row.autoError = result.ok ? "" : result.error;
+      if (result.rows.length !== rows.length) throw new Error("试算结果不完整，请重试");
+      rows.forEach((row, i) => {
+        const q = result.rows[i];
+        row.auto = q.amount;
+        row.autoVolume = q.volume;
+        row.autoError = q.error || (q.missing ? "未匹配到单价，请补充单价或手填金额" : "");
+        row.autoDetail = q.detail || "";
+      });
     } catch (error) {
       if (token !== amountToken) return;
-      row.autoVolume = null;
-      row.auto = null;
-      row.autoError = errorMessage(error);
+      for (const row of rows) {
+        row.autoVolume = null;
+        row.auto = null;
+        row.autoError = errorMessage(error);
+        row.autoDetail = "";
+      }
     }
   }
 
@@ -1066,18 +1105,20 @@ function entryRowChecks(row: EntryRow, date: string) {
 
   const volumeText = String(row.volume).trim();
   if (volumeText === "") {
-    if (!(Number(row.autoVolume) > 0)) problems.push("方量没填，备注里也没算式可用");
+    if (!(Number(row.autoVolume) > 0)) problems.push(row.autoError || "方量没填，备注里也没算式可用");
   } else {
     const volume = Number(volumeText);
     if (!Number.isFinite(volume) || volume <= 0) problems.push("方量要大于 0");
+    else if (Number(volume.toFixed(3)) !== volume) problems.push("方量最多填写三位小数");
   }
 
   const override = String(row.amount_override).trim();
   if (override !== "") {
     const amount = Number(override);
     if (!Number.isFinite(amount) || amount < 0) problems.push("手填金额要是不小于 0 的数字");
+    else if (Number(amount.toFixed(2)) !== amount) problems.push("手填金额最多填写两位小数");
   } else if (row.autoError || row.auto === null || !Number.isFinite(row.auto)) {
-    problems.push("金额算不出来，先检查公式和单价");
+    if (!problems.includes(row.autoError)) problems.push(row.autoError || "金额算不出来，先检查公式和单价");
   }
 
   return problems;
@@ -1183,6 +1224,8 @@ async function saveRows() {
         truck_model: row.truck_model.trim(),
         remark: row.remark.trim(),
       };
+      item.expected_volume = String(row.volume).trim() ? Number(row.volume) : row.autoVolume;
+      item.expected_amount = String(row.amount_override).trim() ? Number(row.amount_override) : row.auto;
       if (row.id) item.id = row.id;
       if (String(row.volume).trim() !== "") item.volume = Number(row.volume);
       if (String(row.amount_override).trim() !== "") item.amount_override = Number(row.amount_override);
@@ -1305,7 +1348,7 @@ async function refreshRecent() {
                 <td class="strong" data-label="客户">${esc(row.customer_name)}</td>
                 <td data-label="车型">${esc(row.truck_model) || "—"}</td>
                 <td class="num" data-label="方量">${fmt(row.volume, 3)}</td>
-                <td class="num strong" data-label="金额">${fmt(row.amount)}${
+                <td class="num strong" data-label="金额">${amountButton(row)}${
                   row.amount_source === "manual" ? ' <span class="badge badge-warn">手动</span>' : ""
                 }</td>
                 <td class="wrap muted" data-label="备注">${esc(row.remark) || "—"}</td>
@@ -1326,7 +1369,7 @@ async function refreshRecent() {
             <div class="mob-title"><b>${esc(row.customer_name)}</b>${
               row.truck_model ? `<span class="badge">${esc(row.truck_model)}</span>` : ""
             }</div>
-            <div class="mob-side"><span class="mob-amount">${fmt(row.amount)}<small>元</small></span></div>
+            <div class="mob-side"><span class="mob-amount">${amountButton(row, true)}</span></div>
             <div class="mob-sub">${esc(row.entry_date)} · ${fmt(row.volume, 3)} 方${
               row.remark ? ` · ${esc(row.remark)}` : ""
             }${row.amount_source === "manual" ? ' · <span class="badge badge-warn">手动</span>' : ""}</div>
@@ -1346,7 +1389,7 @@ async function deleteRecord(id: number, after: () => Promise<void>) {
   const row = (state.tab === "entry" ? state.recent : state.dashboard?.rows)?.find((item) => item.id === id);
   if (!row) return toast("记录已变化，请刷新后再试", true);
   const summary = [row.entry_date, row.customer_name, row.scope_label, row.truck_model,
-    row.volume == null ? "未填方量" : `${fmt(row.volume, 3)} 方`, `${fmt(row.amount)} 元`].filter(Boolean).join(" · ");
+    row.volume == null ? "未填方量" : `${fmt(row.volume, 3)} 方`, `${fmt(row.amount, 4)} 元`].filter(Boolean).join(" · ");
   if (!window.confirm(`确定删除记录 #${id}？\n${summary}\n${row.remark || ""}\n删除后不可恢复。`)) return;
   try {
     await api(`/api/records/${id}`, { method: "DELETE" });
@@ -1820,8 +1863,9 @@ function applyRowInput(row: EntryRow, field: string | undefined, value: string) 
 
 viewEntry.addEventListener("input", (event) => {
   if (savingRows) return;
-  const input = closest<HTMLInputElement | HTMLSelectElement>(event.target, "[data-uid]");
+  const input = closest<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(event.target, "[data-uid]");
   if (!input) return;
+  if (input instanceof HTMLTextAreaElement) fitRemark(input);
   const row = findRow(input.dataset.uid);
   if (!row) return;
 
@@ -1864,7 +1908,7 @@ viewEntry.addEventListener("change", (event) => {
     return;
   }
 
-  const input = closest<HTMLInputElement | HTMLSelectElement>(event.target, "[data-uid]");
+  const input = closest<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(event.target, "[data-uid]");
   if (!input) return;
   const row = findRow(input.dataset.uid);
   if (!row) return;
@@ -2119,7 +2163,7 @@ function renderBoardBody() {
       <div class="kpi-group-head">${label}</div>
       <span class="board-count">${fmt(values.count)} 条</span>
       <b class="board-volume">${fmt(values.volume, 3)}<small>方</small></b>
-      <b class="board-money">${fmt(values.amount)}<small>元</small></b>
+      <b class="board-money">${fmt(values.amount, 4)}<small>元</small></b>
       ${share === undefined ? "" : `<div class="share-bar" title="方量占比 ${share}%">
         <span class="is-${type}" style="width:${share}%"></span>
       </div>`}
@@ -2133,7 +2177,7 @@ function renderBoardBody() {
 
   const notices = [];
   if (!data.priceConfigured) {
-    notices.push("公式用到了「单价」，但单价表里还没有正数价格，金额可能全是 0（配置 → 单价表）。");
+    notices.push("今日公式用到了「单价」，但对应价格表中没有正数价格。请到配置 → 计价规则核对单价和版本。");
   }
   if (kpi.missingPrices > 0) {
     notices.push(`有 ${kpi.missingPrices} 条记录没有匹配到单价（已按 0 计算）。`);
@@ -2254,8 +2298,8 @@ function renderChart() {
       ${list
         .map((row) => {
           const height = Math.max(0, (pick(row) / max) * 100);
-          return `<div class="chart-col" title="${esc(row.key)}：${fmt(row.volume, 3)} 方 · ${fmt(row.amount)} 元">
-            <span class="chart-value">${metric === "amount" ? fmt(row.amount) : fmt(row.volume, 3)}</span>
+          return `<div class="chart-col" title="${esc(row.key)}：${fmt(row.volume, 3)} 方 · ${fmt(row.amount, 4)} 元">
+            <span class="chart-value">${metric === "amount" ? fmt(row.amount, 4) : fmt(row.volume, 3)}</span>
             <span class="chart-bar" style="height:${height.toFixed(1)}%"></span>
             <span class="chart-x">${esc(label(row))}</span>
           </div>`;
@@ -2299,7 +2343,7 @@ function renderGroupTable() {
                 <td class="strong">${esc(row.key) || "—"}</td>
                 <td class="num">${row.count}</td>
                 <td class="num">${fmt(row.volume, 3)}</td>
-                <td class="num strong">${fmt(row.amount)}</td>
+                <td class="num strong">${fmt(row.amount, 4)}</td>
                 <td>
                   <div class="share">
                     <div class="bar"><span style="width:${Math.max(0, percent).toFixed(1)}%"></span></div>
@@ -2319,7 +2363,7 @@ function renderGroupTable() {
             return `
           <div class="mob-row">
             <div class="mob-title"><b>${esc(row.key) || "—"}</b></div>
-            <div class="mob-side"><span class="mob-amount">${fmt(row.amount)}<small>元</small></span></div>
+            <div class="mob-side"><span class="mob-amount">${fmt(row.amount, 4)}<small>元</small></span></div>
             <div class="mob-sub">${row.count} 条 · ${fmt(row.volume, 3)} 方</div>
             <div class="mob-bar">
               <div class="share">
@@ -2367,7 +2411,7 @@ function renderDetailTable() {
       const dayVolume = slice.reduce((sum, row) => sum + (Number(row.volume) || 0), 0);
       const dayAmount = slice.reduce((sum, row) => sum + (Number(row.amount) || 0), 0);
       desc.innerHTML = `<b>${esc(day.key)}</b> · ${slice.length} 条 · ${fmt(dayVolume, 3)} 方 · ${fmt(
-        dayAmount,
+        dayAmount, 4,
       )} 元 <span class="muted">（第 ${state.page} / ${days.length} 天，共 ${totalCount} 条）</span>`;
     }
   }
@@ -2388,9 +2432,7 @@ function renderDetailTable() {
                 <td>${esc(row.truck_model) || "—"}</td>
                 <td class="strong">${esc(row.customer_name)}</td>
                 <td class="num">${fmt(row.volume, 3)}</td>
-                <td class="num strong">${
-                  row.amount_error ? '<span class="badge badge-danger">公式错误</span>' : fmt(row.amount)
-                }${row.amount_source === "manual" ? ' <span class="badge badge-warn">手动</span>' : ""}</td>
+                <td class="num strong">${amountButton(row)}${row.amount_source === "manual" ? ' <span class="badge badge-warn">手动</span>' : ""}</td>
                 <td class="wrap muted detail-remark">${esc(row.remark) || "—"}</td>
                 <td class="col-actions">
                   <div class="row-actions">${recordActions(row.id)}</div>
@@ -2411,9 +2453,7 @@ function renderDetailTable() {
             }">${esc(row.scope_label)}</span>${
               row.truck_model ? `<span class="badge">${esc(row.truck_model)}</span>` : ""
             }</div>
-            <div class="mob-side"><span class="mob-amount">${
-              row.amount_error ? "公式错误" : `${fmt(row.amount)}<small>元</small>`
-            }</span></div>
+            <div class="mob-side"><span class="mob-amount">${amountButton(row, true)}</span></div>
             <div class="mob-sub">${fmt(row.volume, 3)} 方${row.amount_source === "manual" ? ' <span class="badge badge-warn">手动</span>' : ""}</div>
             <div class="mob-actions">${recordActions(row.id)}</div>
             ${row.remark ? `<div class="mob-remark">${esc(row.remark)}</div>` : ""}
@@ -2656,39 +2696,20 @@ viewBoard.addEventListener("submit", (event) => {
 
 /* ---------------------------------------------------------------- 配置页 */
 
-function customerOptions(selected: string) {
-  const items = state.meta?.dicts.customer || [];
-  return [`<option value=""${selected ? "" : " selected"}>（空）</option>`]
-    .concat(
-      items.map(
-        (item) => `<option value="${esc(item.label)}"${item.label === selected ? " selected" : ""}>${esc(item.label)}</option>`,
-      ),
-    )
-    .join("");
-}
+let pricingDirty: (() => boolean) | null = null;
 
-function modelOptions(selected: string) {
-  const items = state.meta?.dicts.truck_model || [];
-  return [`<option value=""${selected ? "" : " selected"}>（空）</option>`]
-    .concat(
-      items.map(
-        (item) => `<option value="${esc(item.label)}"${item.label === selected ? " selected" : ""}>${esc(item.label)}</option>`,
-      ),
-    )
-    .join("");
-}
-
-function previewSample(scopeKey: Scope): PreviewSample {
-  if (!state.preview[scopeKey]) {
-    const customers = state.meta?.dicts.customer || [];
-    const preferred = customers.find((item) => item.label === "蒲发混凝土") || customers[0];
-    state.preview[scopeKey] = {
-      customer: preferred?.label || "",
-      model: (state.meta?.dicts.truck_model || [])[0]?.label || "",
-      date: state.meta?.today || "",
-    };
+async function refreshConfig() {
+  const meta = state.meta;
+  if (!meta) return;
+  const updated = await api<MetaData>("/api/meta");
+  if (state.meta !== meta) return;
+  Object.assign(meta, updated);
+  renderPriceTable();
+  if (state.tab === "board") void loadDashboard();
+  if (state.tab === "entry") {
+    if (!savingRows) scheduleAmounts(0);
+    void refreshRecent();
   }
-  return state.preview[scopeKey];
 }
 
 let configSection = "names";
@@ -2697,15 +2718,7 @@ function hasConfigDraft() {
   if (!state.meta) return false;
   const inputs = viewConfig.querySelectorAll<HTMLInputElement>("#price-form input, .inline-add input");
   if (Array.from(inputs).some(input => input.value !== input.defaultValue || input.validity.badInput)) return true;
-  return state.meta.scopes.some(({ key }) => {
-    const card = viewConfig.querySelector<HTMLElement>(`.rule-card[data-scope="${key}"]`);
-    const saved = state.meta?.formulas[key];
-    if (!card || !saved) return false;
-    return (["amount_formula", "volume_formula", "amount_decimals"] as const).some(field => {
-      const control = card.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-formula="${field}"]`);
-      return control && control.value.trim() !== String(saved[field]);
-    });
-  });
+  return pricingDirty?.() ?? false;
 }
 
 function selectConfigSection(section: string) {
@@ -2718,33 +2731,25 @@ function selectConfigSection(section: string) {
     node.classList.toggle("is-active", active);
     node.setAttribute("aria-pressed", String(active));
   }
-  for (const { key } of state.meta?.scopes || []) {
-    if (section === "rules") schedulePreview(key, 0);
-    else cancelPreview(key);
+  if (section === "rules" && !pricingDirty && state.meta) {
+    pricingDirty = mountPricing(requiredElement("#pricing-editor"), state.meta, api, refreshConfig);
   }
 }
 
 function renderConfig() {
   const meta = state.meta;
   if (!meta) return;
-  const usesPrice = Boolean(meta.usesPrice);
+  pricingDirty = null;
 
   requiredElement("#view-config").innerHTML = `
     <div class="stack">
       <nav class="segmented settings-nav" aria-label="设置分类">
         <button type="button" data-open-settings="names">客户与车型</button>
-        <button type="button" data-open-settings="prices">单价表</button>
         <button type="button" data-open-settings="rules">计价规则</button>
+        <button type="button" data-open-settings="prices">单价表</button>
       </nav>
       <div class="card" data-settings="rules" hidden>
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">计价规则</h2>
-            <p class="card-desc">先试算再保存。更改金额公式会重算按公式计价的历史记录，手动金额不变。</p>
-          </div>
-          <div class="spacer"></div>
-        </div>
-        <div class="rule-grid">${meta.scopes.map((scope) => ruleCardHtml(scope, meta)).join("")}</div>
+        <div id="pricing-editor"></div>
       </div>
 
       <div class="card" data-settings="names">
@@ -2759,7 +2764,7 @@ function renderConfig() {
       <div class="card" data-settings="prices" hidden>
         <div class="card-head">
           <div><h2 class="card-title">单价表</h2>
-          <p class="card-desc">${usesPrice ? "公式按客户和车型匹配价格。修改单价可能影响历史金额。" : "当前公式未使用单价表。只有公式引用单价时，这里的设置才会生效。"}</p></div>
+          <p id="price-help" class="card-desc"></p></div>
         </div>
         <div>
           <form id="price-form">
@@ -2793,80 +2798,6 @@ function renderConfig() {
   selectConfigSection(configSection);
 }
 
-function ruleCardHtml(scope: ScopeDefinition, meta: MetaData) {
-  const formula = meta.formulas[scope.key] || {
-    volume_formula: "",
-    amount_formula: "",
-    amount_decimals: 2,
-  };
-  const sample = previewSample(scope.key);
-
-  return `
-    <div class="rule-card" data-scope="${scope.key}">
-      <div class="rule-head">
-        <span class="badge badge-${scope.key}">${esc(scope.label)}</span>
-        <span class="rule-saved mono" data-saved="${scope.key}" title="当前生效的金额公式">${esc(
-          formula.amount_formula,
-        )}</span>
-      </div>
-
-      <label class="field">
-        <span>金额公式</span>
-        <input class="formula-input" data-formula="amount_formula" data-scope-input="${scope.key}" value="${esc(
-          formula.amount_formula,
-        )}" spellcheck="false" autocomplete="off" />
-      </label>
-
-      <div class="vars" data-vars="${scope.key}">
-        ${meta.variables
-          .map((name) => `<button class="var-chip" type="button" data-var="${esc(name)}">${esc(name)}</button>`)
-          .join("")}
-      </div>
-
-      <details class="rule-extra">
-        <summary>方量公式 / 小数位 / 可用函数</summary>
-        <div class="formula-row">
-          <span>方量公式</span>
-          <input class="formula-input" data-formula="volume_formula" value="${esc(formula.volume_formula)}" spellcheck="false" autocomplete="off" />
-        </div>
-        <div class="formula-row">
-          <span>金额小数位</span>
-          <select data-formula="amount_decimals">
-            ${[0, 1, 2, 3, 4]
-              .map((n) => `<option value="${n}"${Number(formula.amount_decimals) === n ? " selected" : ""}>${n} 位</option>`)
-              .join("")}
-          </select>
-        </div>
-        <div class="func-list">
-          ${meta.functions.map((fn) => `<div><code>${esc(fn.syntax)}</code><span>${esc(fn.description)}</span></div>`).join("")}
-        </div>
-      </details>
-
-      <div class="rule-preview">
-        <div class="preview-controls">
-          <label class="field"><span>试算客户</span>
-            <select data-preview="customer" data-preview-scope="${scope.key}">${customerOptions(sample.customer)}</select>
-          </label>
-          <label class="field"><span>车型</span>
-            <select data-preview="model" data-preview-scope="${scope.key}">${modelOptions(sample.model)}</select>
-          </label>
-          <label class="field"><span>日期</span>
-            <input type="date" data-preview="date" data-preview-scope="${scope.key}" value="${esc(sample.date)}" />
-          </label>
-        </div>
-        <div class="preview-result" data-preview="${scope.key}"><div class="empty">试算中…</div></div>
-      </div>
-
-      <div class="form-actions">
-        <button class="btn btn-primary btn-sm" type="button" data-save-formula="${scope.key}">保存规则</button>
-        <button class="btn btn-sm" type="button" data-reset-formula="${scope.key}">恢复默认</button>
-        <span class="spacer"></span>
-        <span class="hint" data-decimals>金额保留 ${formula.amount_decimals} 位小数</span>
-      </div>
-    </div>
-  `;
-}
-
 function dictColumnHtml(kind: DictKind, meta: MetaData) {
   const label = meta.dictKinds[kind]?.label || kind;
   const items = meta.dicts[kind] || [];
@@ -2893,92 +2824,20 @@ function dictColumnHtml(kind: DictKind, meta: MetaData) {
   `;
 }
 
-const PREVIEW_VOLUMES = [8, 10, 20, 30, 40, 88];
-const previewTimers = new Map<Scope, number>();
-const previewVersions: Record<Scope, number> = { pump: 0, mixer: 0 };
-
-function cancelPreview(scopeKey: Scope) {
-  window.clearTimeout(previewTimers.get(scopeKey));
-  previewVersions[scopeKey]++;
-}
-
-function schedulePreview(scopeKey: Scope, delay = 450) {
-  cancelPreview(scopeKey);
-  previewTimers.set(
-    scopeKey,
-    window.setTimeout(() => void computePreview(scopeKey), delay),
-  );
-}
-
-async function computePreview(scopeKey: Scope) {
-  cancelPreview(scopeKey);
-  const version = previewVersions[scopeKey];
-  // 用 .rule-card 限定：录入页的「泵车/搅拌车」按钮也带 data-scope
-  const card = $(".rule-card" + `[data-scope="${scopeKey}"]`);
-  const target = $(`.preview-result[data-preview="${scopeKey}"]`);
-  if (!card || !target) return;
-
-  const expression = requiredElement<HTMLInputElement>('[data-formula="amount_formula"]', card).value.trim() || "0";
-  const sample = previewSample(scopeKey);
-  const body = {
-    scope: scopeKey,
-    expression,
-    entry_date: sample.date,
-    customer_name: sample.customer,
-    truck_model: sample.model,
-    remark: "",
-  };
-
-  const results: { volume: number; amount: number | null; error: string }[] = [];
-  for (const volume of PREVIEW_VOLUMES) {
-    if (version !== previewVersions[scopeKey] || !target.isConnected || state.tab !== "config") return;
-    try {
-      const result = await api<EvaluationData>("/api/evaluate", { method: "POST", body: { ...body, volume } });
-      results.push({ volume, amount: result.ok ? Number(result.value) : null, error: result.ok ? "" : result.error });
-    } catch (error) {
-      results.push({ volume, amount: null, error: errorMessage(error) });
-    }
-  }
-
-  if (version !== previewVersions[scopeKey] || !target.isConnected) return;
-  const amounts = results.map((item) => item.amount).filter((amount) => amount !== null);
-  if (!amounts.length) {
-    target.innerHTML = `<div class="empty">${esc(results[0]?.error || "公式无法计算")}</div>`;
-    return;
-  }
-
-  const max = Math.max(...amounts, 1);
-
-  target.innerHTML = `
-    <table class="mini-table">
-      <thead><tr><th class="num">方量</th><th class="num">金额</th><th></th></tr></thead>
-      <tbody>
-        ${results
-          .map(
-            (item) => `
-          <tr>
-            <td class="num">${item.volume}</td>
-            <td class="num strong">${
-              item.amount === null ? `<span class="badge badge-danger">错误</span>` : fmt(item.amount)
-            }</td>
-            <td class="mini-bar-col"><div class="bar"><span style="width:${
-              item.amount === null ? 0 : Math.max(3, (item.amount / max) * 100).toFixed(1)
-            }%"></span></div></td>
-          </tr>`,
-          )
-          .join("")}
-      </tbody>
-    </table>
-    <p class="hint preview-note">按「${esc(sample.customer || "空客户")} / ${esc(sample.model || "空车型")} / ${esc(
-      sample.date,
-    )}」试算</p>
-  `;
-}
-
 function renderPriceTable() {
   const wrap = $("#price-table");
   const prices = state.meta?.prices;
-  if (!wrap || !prices) return;
+  if (!wrap || !prices || !state.meta) return;
+  const meta = state.meta;
+  requiredElement("#price-help").textContent = meta.scopes.map(({ key, label }) => {
+    const v = meta.pricing.versions.filter(item => item.scope === key && item.effective_from <= meta.today)
+      .sort((a, b) => b.effective_from.localeCompare(a.effective_from) || b.id - a.id)[0];
+    const plan = v?.plan ?? meta.pricing.base[key];
+    if (plan.mode === "standard" || !/单价|\bprice\s*[(（]/i.test(plan.amount_formula + " " + plan.volume_formula)) {
+      return label + "今日不使用单价表。";
+    }
+    return label + (plan.prices ? "使用版本保存的单价快照。" : "使用当前单价表。");
+  }).join("") + "未发布版本的自定义公式若引用单价，修改这里会影响对应旧账。";
 
   wrap.innerHTML = prices.length
     ? `<div class="table-wrap stack-wrap">
@@ -3007,7 +2866,6 @@ function renderPriceTable() {
 /* ---------------------------------------------------------------- 配置页事件 */
 
 const viewConfig = requiredElement("#view-config");
-let lastFormulaInput: HTMLInputElement | null = null;
 
 viewConfig.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.isComposing && closest(event.target, ".inline-add input")) {
@@ -3050,58 +2908,6 @@ viewConfig.addEventListener("click", async (event) => {
     return;
   }
 
-  const saveScope = closest(event.target, "[data-save-formula]")?.dataset.saveFormula;
-  if (isScope(saveScope)) {
-    const card = $(`.rule-card[data-scope="${saveScope}"]`);
-    if (!card) return;
-    const body = {
-      scope: saveScope,
-      volume_formula: requiredElement<HTMLInputElement>('[data-formula="volume_formula"]', card).value.trim(),
-      amount_formula: requiredElement<HTMLInputElement>('[data-formula="amount_formula"]', card).value.trim(),
-      amount_decimals: Number(requiredElement<HTMLSelectElement>('[data-formula="amount_decimals"]', card).value),
-    };
-    try {
-      const previous = state.meta?.formulas[saveScope];
-      const changed = previous?.amount_formula !== body.amount_formula || previous?.amount_decimals !== body.amount_decimals;
-      if (changed && !window.confirm(`保存后，${scopeDef(saveScope).label}按公式计价的历史金额也会重算。确认保存？`)) return;
-      await api("/api/formulas", { method: "PUT", body });
-      state.meta = await api<MetaData>("/api/meta");
-      const saved = $(`[data-saved="${saveScope}"]`);
-      if (saved) saved.textContent = state.meta.formulas[saveScope].amount_formula;
-      requiredElement("[data-decimals]", card).textContent = `金额保留 ${state.meta.formulas[saveScope].amount_decimals} 位小数`;
-      toast("规则已保存");
-      computePreview(saveScope);
-    } catch (error) {
-      toast(errorMessage(error), true);
-    }
-    return;
-  }
-
-  const resetScope = closest(event.target, "[data-reset-formula]")?.dataset.resetFormula;
-  if (isScope(resetScope)) {
-    const defaults = state.meta?.formulaDefaults?.[resetScope];
-    if (!defaults) return toast("没有默认公式", true);
-    const card = $(`.rule-card[data-scope="${resetScope}"]`);
-    if (!card) return;
-    requiredElement<HTMLInputElement>('[data-formula="amount_formula"]', card).value = defaults.amount_formula;
-    requiredElement<HTMLInputElement>('[data-formula="volume_formula"]', card).value = defaults.volume_formula;
-    requiredElement<HTMLSelectElement>('[data-formula="amount_decimals"]', card).value = String(defaults.amount_decimals ?? 2);
-    computePreview(resetScope);
-    toast("已填入默认公式，记得点保存");
-    return;
-  }
-
-  const varName = closest(event.target, "[data-var]")?.dataset.var;
-  if (varName) {
-    const card = closest(event.target, "[data-scope]");
-    if (!card) return;
-    const fallback = requiredElement<HTMLInputElement>('[data-formula="amount_formula"]', card);
-    const focused = lastFormulaInput && card.contains(lastFormulaInput) ? lastFormulaInput : fallback;
-    insertAtCursor(focused, varName);
-    if (isScope(card.dataset.scope)) schedulePreview(card.dataset.scope, 200);
-    return;
-  }
-
   const delPrice = closest(event.target, "[data-del-price]")?.dataset.delPrice;
   if (delPrice) {
     const price = state.meta?.prices.find(item => String(item.id) === delPrice);
@@ -3113,8 +2919,7 @@ viewConfig.addEventListener("click", async (event) => {
     try {
       await api(`/api/prices/${delPrice}`, { method: "DELETE" });
       toast("已删除");
-      state.meta = await api<MetaData>("/api/meta");
-      renderPriceTable();
+      await refreshConfig();
     } catch (error) {
       toast(errorMessage(error), true);
     }
@@ -3134,31 +2939,13 @@ viewConfig.addEventListener("input", (event) => {
     requiredElement(".badge", column).textContent = query ? `${count} / ${chips.length}` : String(count);
     return;
   }
-  const input = closest(event.target, "[data-formula]");
-  if (!input) return;
-  const scope = input.closest<HTMLElement>("[data-scope]")?.dataset.scope;
-  if (input.dataset.formula === "amount_formula" && isScope(scope)) schedulePreview(scope);
-});
-
-viewConfig.addEventListener("focusin", (event) => {
-  const input = closest(event.target, "[data-formula]");
-  if (input instanceof HTMLInputElement) lastFormulaInput = input;
-});
-
-viewConfig.addEventListener("change", (event) => {
-  const control = closest<HTMLInputElement | HTMLSelectElement>(event.target, "[data-preview]");
-  if (!control) return;
-  const scopeKey = control.dataset.previewScope;
-  const field = control.dataset.preview;
-  if (!isScope(scopeKey) || (field !== "customer" && field !== "model" && field !== "date")) return;
-  const sample = previewSample(scopeKey);
-  sample[field] = control.value;
-  computePreview(scopeKey);
 });
 
 viewConfig.addEventListener("submit", async (event) => {
-  if (!closest(event.target, "#price-form")) return;
+  const form = closest<HTMLFormElement>(event.target, "#price-form");
+  if (!form) return;
   event.preventDefault();
+  if (form.inert) return;
 
   const priceText = requiredElement<HTMLInputElement>("#p-price").value.trim();
   if (!priceText) return toast("请填写单价，免收时请输入 0", true);
@@ -3171,35 +2958,34 @@ viewConfig.addEventListener("submit", async (event) => {
   };
   if (!Number.isFinite(body.price) || body.price < 0) return toast("单价必须是不小于 0 的数字", true);
   const globalPrice = body.customer_name === "*" && body.truck_model === "*";
-  if (globalPrice || body.price === 0) {
+  const previous = state.meta?.prices.find(item => item.scope === body.scope &&
+    item.customer_name === body.customer_name && item.truck_model === body.truck_model);
+  if (globalPrice || body.price === 0 || (previous && previous.price !== body.price)) {
     const target = globalPrice ? "全部客户的默认单价" : body.customer_name + " / " + body.truck_model;
-    if (!window.confirm(`确认将${body.scope === "pump" ? "泵车" : "搅拌车"}的${target}设为 ${body.price} 元/方？`)) return;
+    const old = previous ? `从 ${previous.price} 元/方改为` : "设为";
+    if (!window.confirm(`确认将${body.scope === "pump" ? "泵车" : "搅拌车"}的${target}${old} ${body.price} 元/方？`)) return;
   }
 
+  form.inert = true;
   try {
     await api("/api/prices", { method: "POST", body });
+    if (!form.isConnected) return;
     toast("单价已保存");
-    requiredElement<HTMLFormElement>("#price-form").reset();
+    form.reset();
     requiredElement<HTMLSelectElement>("#p-scope").value = body.scope;
-    state.meta = await api<MetaData>("/api/meta");
-    renderPriceTable();
+    await refreshConfig();
   } catch (error) {
     toast(errorMessage(error), true);
+  } finally {
+    form.inert = false;
   }
 });
 
 async function refreshDicts(kind: DictKind) {
-  state.meta = await api<MetaData>("/api/meta");
+  await refreshConfig();
+  if (!state.meta) return;
   const column = $(`.dict-column[data-kind="${kind}"]`);
   if (column) column.outerHTML = dictColumnHtml(kind, state.meta);
-}
-
-function insertAtCursor(input: HTMLInputElement, text: string) {
-  const start = input.selectionStart ?? input.value.length;
-  const end = input.selectionEnd ?? input.value.length;
-  input.value = `${input.value.slice(0, start)}${text}${input.value.slice(end)}`;
-  input.focus();
-  input.selectionStart = input.selectionEnd = start + text.length;
 }
 
 /* ---------------------------------------------------------------- 启动 */
