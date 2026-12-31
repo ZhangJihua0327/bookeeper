@@ -2001,3 +2001,28 @@ table.table {
 @media (prefers-reduced-motion: reduce) {
   .view, .dialog, .dialog-card, .kpi-skeleton { animation: none; }
 }
+
+#build-notice { margin-top: auto; }
+#reload-build {
+  width: 100%;
+  min-height: 40px;
+  color: var(--brand-strong);
+  background: var(--brand-soft);
+  border-color: var(--brand-line);
+  font-weight: 600;
+}
+#reload-build:hover { border-color: var(--brand); }
+#reload-build .icon { width: 17px; height: 17px; }
+@media (max-width: 980px) {
+  #build-notice { margin: 0 0 0 auto; }
+}
+@media (max-width: 720px), (min-width: 981px) and (max-width: 1199px) {
+  #reload-build {
+    flex-direction: column;
+    gap: 3px;
+    padding: 5px;
+    font-size: 12px;
+    min-height: 48px;
+  }
+  #reload-build:focus-visible { outline-offset: -2px; }
+}

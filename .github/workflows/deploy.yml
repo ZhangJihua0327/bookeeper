@@ -66,14 +66,27 @@ jobs:
           # 校验用户实际访问的站点。未带 cookie 的账本请求应返回 401。
           probe() {
             curl --silent --show-error --connect-timeout 5 --max-time 15 \
-              -o /dev/null -w '%{http_code}' "$PUBLIC_ORIGIN$1" || true
+              -o "${2:-/dev/null}" -w '%{http_code}' "$PUBLIC_ORIGIN$1" || true
+          }
+          # 旧入口和新版 API 即使都返回 200，也可能让用户继续看到旧表单。
+          verify_assets() {
+            build=$(jq -er '.build | select(test("^[a-f0-9]{16}$"))' "$RUNNER_TEMP/health.json") || return 1
+            grep -Fq "src=\"/assets/$build/app.js\"" "$RUNNER_TEMP/index.html" || return 1
+            grep -Fq "href=\"/assets/$build/pricing.css\"" "$RUNNER_TEMP/index.html" || return 1
+            for file in app.js pricing.js styles.css board.css entry.css pricing.css; do
+              status=$(probe "/assets/$build/$file" "$RUNNER_TEMP/$file")
+              [ "$status" = 200 ] && [ -s "$RUNNER_TEMP/$file" ] || return 1
+            done
+            grep -Fq './pricing.js' "$RUNNER_TEMP/app.js" || return 1
+            grep -Fq 'mountPricing' "$RUNNER_TEMP/pricing.js" || return 1
+            echo "frontend build verified: $build"
           }
           attempt=1
           while [ "$attempt" -le 5 ]; do
-            health=$(probe /api/health)
-            index=$(probe /)
+            health=$(probe /api/health "$RUNNER_TEMP/health.json")
+            index=$(probe / "$RUNNER_TEMP/index.html")
             protected=$(probe /api/meta)
-            if [ "$health" = "200" ] && [ "$index" = "200" ] && [ "$protected" = "401" ]; then
+            if [ "$health" = "200" ] && [ "$index" = "200" ] && [ "$protected" = "401" ] && verify_assets; then
               echo "public probe ok: health=$health index=$index protected=$protected (attempt $attempt)"
               exit 0
             fi

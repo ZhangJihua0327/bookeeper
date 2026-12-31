@@ -39,7 +39,7 @@ async function request<T = unknown>(path: string, { method = "GET", body, auth =
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await response.text();
-  let json: { ok?: boolean; data?: T; db?: string; code?: string; error?: string } | null = null;
+  let json: { ok?: boolean; data?: T; db?: string; build?: string; code?: string; error?: string } | null = null;
   try {
     json = JSON.parse(text);
   } catch {
@@ -71,6 +71,7 @@ test("健康检查", async () => {
   const res = await request("/api/health", { auth: false });
   assert.equal(res.status, 200);
   assert.equal(res.json?.db, "up");
+  assert.match(res.json?.build ?? "", /^[a-f0-9]{16}$/);
 });
 
 test("未登录访问接口返回 401", async () => {
@@ -374,27 +375,68 @@ test("公式试算接口", async () => {
   assert.equal(res.json?.data?.unitPrice, 25);
 });
 
-test("静态页面、编译后的脚本和样式可访问", async () => {
+test("静态页面、入口、相对导入的计价模块和样式使用健康检查报告的同一版本", async () => {
+  const health = await request("/api/health", { auth: false });
+  const build = health.json?.build;
+  assert.ok(build);
+  const prefix = "/assets/" + build;
   const res = await request("/", { auth: false });
   assert.equal(res.status, 200);
   assert.match(res.text, /Bookeeper/);
-  assert.match(res.text, /src="\/app\.js"/);
+  assert.ok(res.text.includes(`<meta name="app-build" content="${build}"`));
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const index = await request("/index.html", { auth: false });
+  assert.equal(index.status, 200);
+  assert.equal(index.text, res.text);
 
-  const script = await request("/app.js", { auth: false });
+  const entry = res.text.match(/<script type="module" src="([^"]+)"/)?.[1];
+  assert.equal(entry, prefix + "/app.js");
+  const script = await request(entry, { auth: false });
   assert.equal(script.status, 200);
   assert.match(script.headers.get("content-type") ?? "", /javascript/);
   assert.match(script.text, /function boot\(/);
+  assert.match(script.headers.get("cache-control") ?? "", /immutable/);
+  const relative = script.text.match(/import\s*\{\s*mountPricing\s*\}\s*from\s*["']([^"']+)["']/)?.[1];
+  assert.equal(relative, "./pricing.js");
+  const pricingPath = new URL(relative, base + entry).pathname;
+  assert.equal(pricingPath, prefix + "/pricing.js");
+  const pricing = await request(pricingPath, { auth: false });
+  assert.equal(pricing.status, 200);
+  assert.match(pricing.headers.get("content-type") ?? "", /javascript/);
+  assert.match(pricing.text, /export function mountPricing/);
 
   const sheets = [...res.text.matchAll(/<link rel="stylesheet" href="(\/[^"]+\.css)"/g)].map((m) => m[1]);
-  assert.deepEqual(sheets, ["/styles.css", "/board.css", "/entry.css", "/pricing.css"]);
-  const pricing = await request("/pricing.js", { auth: false });
-  assert.equal(pricing.status, 200);
-  assert.match(pricing.text, /export function mountPricing/);
+  assert.deepEqual(sheets, ["/styles.css", "/board.css", "/entry.css", "/pricing.css"].map(path => prefix + path));
   for (const path of sheets) {
     const stylesheet = await request(path, { auth: false });
     assert.equal(stylesheet.status, 200, path);
     assert.match(stylesheet.headers.get("content-type") ?? "", /text\/css/);
+    assert.match(stylesheet.headers.get("cache-control") ?? "", /immutable/);
     assert.ok(stylesheet.text.trim(), path);
+  }
+
+  for (const path of [entry, pricingPath, ...sheets]) {
+    const legacy = await request(path.slice(prefix.length), { auth: false });
+    assert.equal(legacy.status, 200);
+    assert.equal(legacy.headers.get("cache-control"), "no-cache");
+    const current = await request(path, { auth: false });
+    assert.ok(legacy.text === current.text, "兼容路径内容不同：" + path);
+  }
+  const head = await request(entry, { auth: false, method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(head.text, "");
+  assert.equal(Number(head.headers.get("content-length")), Buffer.byteLength(script.text));
+});
+
+test("静态资源只接受当前版本和已发布文件，不回退到其他版本或首页", async () => {
+  const build = (await request("/api/health", { auth: false })).json?.build;
+  assert.ok(build);
+  const wrongBuild = (build[0] === "0" ? "1" : "0") + build.slice(1);
+  for (const path of [
+    "/assets/" + wrongBuild + "/app.js", "/assets/invalid/app.js", "/assets/" + build + "/index.html",
+    "/assets/" + build + "/app.ts", "/assets/" + build + "/%2e%2e%2fapp.js", "/assets/" + build + "/%ZZ",
+  ]) {
+    assert.equal((await request(path, { auth: false })).status, 404, path);
   }
 });
 

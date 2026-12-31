@@ -346,13 +346,23 @@ async function afterLogin() {
 
 function tabFromHash() {
   const key = location.hash.replace(/^#/, "");
+  if (key === "pricing" || key === "prices") return "config";
   return TABS.find((tab) => tab === key) ?? "board";
+}
+
+function sectionFromHash() {
+  return location.hash === "#pricing" ? "rules" : location.hash === "#prices" ? "prices" : "names";
+}
+
+function sectionHash(section: string) {
+  return section === "rules" ? "#pricing" : section === "prices" ? "#prices" : "#config";
 }
 
 window.addEventListener("hashchange", () => {
   if (!state.meta || location.hash === "#page-title") return;
   const tab = tabFromHash();
   if (tab !== state.tab) switchTab(tab, { syncHash: false });
+  else if (tab === "config") selectConfigSection(sectionFromHash());
 });
 
 requiredElement("#tabs").addEventListener("click", (event) => {
@@ -400,13 +410,15 @@ function switchTab(key: string, { syncHash = true } = {}) {
   });
   for (const key of TABS) $(`#view-${key}`)?.classList.toggle("hidden", key !== tab);
 
-  if (syncHash && location.hash !== `#${tab}`) history.pushState(null, "", `#${tab}`);
+  if (tab === "config" && tabFromHash() === "config") configSection = sectionFromHash();
+  const nextHash = tab === "config" ? sectionHash(configSection) : "#" + tab;
+  if (syncHash && location.hash !== nextHash) history.pushState(null, "", nextHash);
   if (tab !== "board") document.body.classList.remove("health-bad", "health-warn");
 
   if (tab === "board") renderBoard();
   if (tab === "entry") renderEntry();
   if (tab === "config") {
-    if (hasConfigDraft()) selectConfigSection(configSection);
+    if (hasConfigDraft() || (configSection === "rules" && pricingDirty)) selectConfigSection(configSection);
     else renderConfig();
   }
 }
@@ -2746,7 +2758,7 @@ function renderConfig() {
       <nav class="segmented settings-nav" aria-label="设置分类">
         <button type="button" data-open-settings="names">客户与车型</button>
         <button type="button" data-open-settings="rules">计价规则</button>
-        <button type="button" data-open-settings="prices">单价表</button>
+        <button type="button" data-open-settings="prices">公式单价表</button>
       </nav>
       <div class="card" data-settings="rules" hidden>
         <div id="pricing-editor"></div>
@@ -2876,7 +2888,11 @@ viewConfig.addEventListener("keydown", (event) => {
 
 viewConfig.addEventListener("click", async (event) => {
   const section = closest(event.target, "[data-open-settings]")?.dataset.openSettings;
-  if (section) return selectConfigSection(section);
+  if (section) {
+    const hash = sectionHash(section);
+    if (location.hash !== hash) history.replaceState(null, "", hash);
+    return selectConfigSection(section);
+  }
   const addKind = closest(event.target, "[data-add-dict]")?.dataset.addDict;
   if (isDictKind(addKind)) {
     const input = $<HTMLInputElement>(`#new-${addKind}`);
@@ -2994,3 +3010,52 @@ boot().catch((error) => {
   console.error(error);
   toast(errorMessage(error) || "初始化失败", true);
 });
+
+function watchForNewBuild() {
+  const build = document.querySelector<HTMLMetaElement>('meta[name="app-build"]')?.content.trim();
+  if (!build) return;
+  const notice = requiredElement("#build-notice");
+  const reload = requiredElement<HTMLButtonElement>("#reload-build");
+  let checking = false;
+  let checkedAt = -Infinity;
+
+  async function check() {
+    if (document.hidden || checking || !notice.hidden || Date.now() - checkedAt < 60_000) return;
+    checking = true;
+    checkedAt = Date.now();
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 8_000);
+    try {
+      const response = await fetch("/api/health", {
+        credentials: "same-origin", cache: "no-store", signal: controller.signal,
+      });
+      if (!response.ok) return;
+      const result = await response.json();
+      const latest = typeof result?.build === "string" ? result.build.trim() : "";
+      if (result?.ok === true && latest && latest !== build) notice.hidden = false;
+    } catch {
+      // 断网时不打断录入，下次切换时再检查。
+    } finally {
+      window.clearTimeout(timeout);
+      checking = false;
+    }
+  }
+
+  document.addEventListener("visibilitychange", check);
+  window.addEventListener("pageshow", (event) => { if (event.persisted) void check(); });
+  window.addEventListener("hashchange", check);
+  requiredElement("#tabs").addEventListener("click", check);
+  requiredElement("#go-entry").addEventListener("click", check);
+  reload.addEventListener("click", () => {
+    if (savingRows || $("#pricing-editor")?.inert || $("#price-form")?.inert) {
+      return toast("正在保存，请稍后再刷新");
+    }
+    if (hasEntryDraft() || hasConfigDraft()) {
+      return toast("有未保存的录入或配置，请先保存或撤销更改，再刷新页面");
+    }
+    reload.disabled = true;
+    window.location.reload();
+  });
+}
+
+watchForNewBuild();

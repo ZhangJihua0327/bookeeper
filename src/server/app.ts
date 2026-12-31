@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { TLSSocket } from "node:tls";
-import { readFile } from "node:fs/promises";
-import { dirname, extname, join, resolve, sep } from "node:path";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -40,7 +41,8 @@ import type { BatchRecordItem, LedgerStore } from "./ledger-store.js";
 import { DEFAULT_FORMULAS } from "./seed.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const PUBLIC_DIR = resolve(join(here, "..", "public"));
+const PUBLIC_DIR = join(here, "..", "public");
+const STATIC_SITE = loadStaticSite();
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -104,16 +106,18 @@ export function createApp({ store, config, logger = console }: AppOptions) {
   }
 
   return async function handle(request: IncomingMessage, response: ServerResponse) {
-    const url = new URL(request.url || "/", "http://localhost");
+    const target = request.url || "/";
     const method = (request.method || "GET").toUpperCase();
 
     try {
-      const path = decodeURIComponent(url.pathname);
-      if (!path.startsWith("/api/")) {
-        await serveStatic(response, path, method);
+      if (!target.startsWith("/api/")) {
+        // 静态路由只接受资源表中的原始路径，不将用户提供的路径解析为文件名。
+        serveStatic(response, target.split("?", 1)[0], method);
         return;
       }
 
+      const url = new URL(target, "http://localhost");
+      const path = decodeURIComponent(url.pathname);
       await handleApi({ request, response, url, path, method, store, config, logger, limiter, enqueueWrite });
     } catch (error) {
       if (error instanceof PricingError) {
@@ -143,6 +147,7 @@ async function handleApi({ request, response, url, path, method, store, config, 
       db: dbOk ? "up" : "down",
       time: new Date().toISOString(),
       version: "2.0.0",
+      build: STATIC_SITE.build,
     });
     return;
   }
@@ -591,29 +596,45 @@ async function handleLedgerChange(
 
 // ---------------------------------------------------------------- 静态文件
 
-async function serveStatic(response: ServerResponse, path: string, method: string) {
+/** 启动时只读一次。入口和其相对导入的模块使用同一个版本目录。 */
+function loadStaticSite() {
+  const files = new Map<string, Buffer>();
+  const index = readFileSync(join(PUBLIC_DIR, "index.html"));
+  const hash = createHash("sha256").update(index);
+  const assets = ["app.js", "pricing.js", "styles.css", "board.css", "entry.css", "pricing.css"];
+  for (const name of assets) {
+    const bytes = readFileSync(join(PUBLIC_DIR, name));
+    files.set("/" + name, bytes);
+    hash.update(name + ":" + bytes.length + ":").update(bytes);
+  }
+  const build = hash.digest("hex").slice(0, 16);
+  const prefix = "/assets/" + build;
+  for (const name of assets) files.set(prefix + "/" + name, files.get("/" + name)!);
+  const html = index.toString("utf8")
+    .replace("<head>", `<head>\n    <meta name="app-build" content="${build}" />`)
+    .replace(/(src|href)="(\/[^"]+)"/g, (original, attr, path) =>
+      files.has(path) ? `${attr}="${prefix}${path}"` : original);
+  const page = Buffer.from(html);
+  files.set("/", page);
+  files.set("/index.html", page);
+  files.set("/favicon.svg", readFileSync(join(PUBLIC_DIR, "favicon.svg")));
+  return { build, files };
+}
+
+function serveStatic(response: ServerResponse, path: string, method: string) {
   if (method !== "GET" && method !== "HEAD") {
     throw new HttpError(405, "不支持的请求方法");
   }
 
-  const relative = path === "/" ? "index.html" : path.replace(/^\/+/, "");
-  const filePath = resolve(PUBLIC_DIR, relative);
-  if (filePath !== PUBLIC_DIR && !filePath.startsWith(PUBLIC_DIR + sep)) {
-    throw new HttpError(403, "禁止访问");
-  }
-
-  let content;
-  try {
-    content = await readFile(filePath);
-  } catch {
-    throw new HttpError(404, "页面不存在");
-  }
-
-  const type = MIME[extname(filePath).toLowerCase()] || "application/octet-stream";
+  const content = STATIC_SITE.files.get(path);
+  if (!content) throw new HttpError(404, "页面不存在");
+  const type = MIME[extname(path === "/" ? "index.html" : path)] || "application/octet-stream";
+  const cache = path.startsWith("/assets/") ? "public, max-age=31536000, immutable"
+    : path === "/" || path === "/index.html" ? "no-store" : "no-cache";
   response.writeHead(200, {
     "Content-Type": type,
     "Content-Length": content.length,
-    "Cache-Control": "no-cache",
+    "Cache-Control": cache,
     "X-Content-Type-Options": "nosniff",
   });
   if (method === "HEAD") {

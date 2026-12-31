@@ -66,10 +66,60 @@
   vertical-align: 2px;
   background: var(--warn);
 }
-.price-current { flex: 1 1 250px; min-width: 0; }
-.price-current > span { display: block; color: var(--muted); font-size: 12px; }
-.price-current b { color: var(--brand-strong); font-size: 15px; }
-.price-current code { margin: 3px 0 0; }
+.price-top > span, .price-heading > span { font-size: 13px; color: var(--muted); }
+.price-top > span { flex: 1 1 220px; }
+.price-heading .btn { color: var(--brand-strong); }
+.pricing .price-date { margin-top: 14px; }
+.price-numbers {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 18px 0 4px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+.price-numbers > div { min-width: 0; overflow-wrap: anywhere; }
+.price-numbers > div + div { padding-left: 16px; border-left: 1px solid var(--line); }
+.price-numbers span { display: block; color: var(--muted); font-size: 13px; }
+.price-numbers strong { font-size: clamp(23px, 2.3vw, 30px); font-weight: 650; color: var(--ink); }
+.pricing .price-explain { font-size: 14px; line-height: 1.7; color: var(--ink-2); }
+.price-clients { list-style: none; padding: 0; margin: 4px 0 0; }
+.price-person {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 13px 0;
+  overflow-wrap: anywhere;
+}
+.price-person + .price-person { border-top: 1px solid var(--line); }
+.price-person:last-child { padding-bottom: 3px; }
+.price-person > div:first-child { flex: 1 1 130px; min-width: 0; }
+.price-person span { display: block; font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+.price-client-terms { color: var(--brand-strong); }
+.price-client-terms span { color: var(--ink-2); }
+.price-client-actions { display: flex; gap: 7px; }
+.price-client summary { overflow-wrap: anywhere; }
+.price-client .price-exception { margin-top: 2px; }
+#pricing-notice, .pricing .price-scheduled {
+  background: var(--brand-soft);
+  color: var(--brand-strong);
+  font-size: 13px;
+  padding: 10px 14px;
+  border-radius: 9px;
+}
+#pricing-notice { margin-bottom: var(--price-gap); }
+#pricing-extra { margin: 6px 0; }
+#pricing-extra summary { color: var(--muted); font-weight: 500; }
+#pricing-results { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.pricing #pricing-amount-formula, .pricing #pricing-volume-formula {
+  width: 100%;
+  font-size: 15px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  resize: vertical;
+}
 .price-layout {
   display: grid;
   grid-template-columns: minmax(0, 1.14fr) minmax(0, 1fr);
@@ -91,9 +141,7 @@
   gap: 10px 12px;
   margin-top: 12px;
 }
-.price-heading > .btn-ghost:disabled { visibility: hidden; }
-.price-modes { margin-block: 14px 2px; }
-.price-modes + [hidden] + div { margin-top: 10px; }
+.price-modes { margin-block: 10px; }
 .price-subheading,
 #pricing-advanced,
 .price-impact,
@@ -141,7 +189,9 @@
   border: 1px solid var(--brand-line);
 }
 .price-trial > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; }
-.price-trial strong { font-size: 23px; }
+.price-trial strong { font-size: 26px; }
+.price-trial details { margin-top: 2px; }
+.price-trial summary { padding: 3px 0; font-weight: 500; }
 .price-trial p, .price-impact p { color: var(--ink-2); }
 .price-change { margin-top: 10px; gap: 3px 8px; }
 .price-change strong { color: var(--brand-strong); font-size: 17px; }
@@ -174,9 +224,15 @@
   .price-exception { padding: 10px; }
   .price-grid, .price-exception { gap: 8px; }
   .price-confirm { padding-bottom: 4px; }
+  .price-client-actions .btn { flex: 1 1 auto; }
+  .pricing #pricing-amount-formula, .pricing #pricing-volume-formula { font-size: 16px; }
 }
 @media (max-width: 440px) {
-  .price-grid, .price-exception { grid-template-columns: minmax(0, 1fr); }
+  .price-grid:not(.price-pair), .price-exception { grid-template-columns: minmax(0, 1fr); }
+  .price-client-actions { width: 100%; }
+  .price-person > div:first-child { flex-basis: 110px; }
+  .price-numbers > div + div { padding-left: 12px; }
+  .price-top > span { font-size: 12px; }
   .price-confirm .btn { width: 100%; }
   .price-editor, .price-sandbox { padding: 12px 10px; }
 }
