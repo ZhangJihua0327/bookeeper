@@ -46,6 +46,20 @@
 }
 #filter-reset { color: var(--brand); padding-inline: 7px; }
 #filter-status { margin: 5px 0 3px; }
+#business-date-alert:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 6px 0 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  color: #92400e;
+  background: var(--warn-soft);
+  font-size: 13px;
+}
+#business-date-alert button { background: var(--panel); min-height: 36px; }
 
 /* 每个统计块的两列分别显示方量和金额。 */
 #view-board .kpi-group {

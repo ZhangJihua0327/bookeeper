@@ -279,7 +279,9 @@ let currentSession: SessionData | null = null;
 let releaseAccounts: (() => void) | undefined;
 let expiryTimer = 0;
 let businessDayTimer = 0;
-let checkBusinessDay: (() => Promise<void>) | undefined;
+let checkBusinessDay: ((retry?: boolean) => Promise<void> | undefined) | undefined;
+let dateSync: "ready" | "checking" | "failed" = "ready";
+let queuedFilters: Filters | null = null;
 const chosenEntryDates = new WeakSet<AppState["entry"]>();
 let loginPending = false;
 let sessionGeneration = 0;
@@ -329,6 +331,8 @@ function clearAccess(message = "", interrupted = false) {
   window.clearTimeout(expiryTimer);
   window.clearTimeout(businessDayTimer);
   checkBusinessDay = undefined;
+  dateSync = "ready";
+  queuedFilters = null;
   releaseAccounts?.();
   releaseAccounts = undefined;
   currentSession = null;
@@ -496,29 +500,39 @@ function watchBusinessDay(meta: MetaData) {
   let offset = (meta.serverTime ?? Date.now()) - Date.now();
   let day = format.format(Date.now() + offset);
   let serverDay = meta.today;
-  let pending = false;
+  let pending: Promise<void> | undefined;
   let retryAfter = 0;
-  checkBusinessDay = async () => {
-    if (document.hidden || pending || state.meta !== meta || performance.now() < retryAfter) return;
-    if (day === format.format(Date.now() + offset) && serverDay === meta.today) return;
-    pending = true;
-    try {
-      const next = await api<MetaData>("/api/meta");
-      if (state.meta !== meta) return;
-      if (next.today < meta.today) {
-        retryAfter = performance.now() + 30_000;
-        return;
-      }
-      offset = (next.serverTime ?? Date.now()) - Date.now();
-      day = format.format(Date.now() + offset);
-      serverDay = next.today;
-      updateBusinessDay(next.today, next.lunar);
-    } catch {
-      retryAfter = performance.now() + 30_000;
-    } finally {
-      pending = false;
-    }
+  checkBusinessDay = (retry = false) => {
+    if (state.meta !== meta || pending) return pending;
+    if (dateSync === "ready" && day === format.format(Date.now() + offset) && serverDay === meta.today) return;
+    if (!retry && (document.hidden || performance.now() < retryAfter)) return;
+    dateSync = "checking";
+    if ($("#filter-form")) syncBoardActions();
+    pending = refresh().finally(() => { pending = undefined; });
+    return pending;
   };
+  async function refresh() {
+    let next: MetaData;
+    try {
+      next = await api<MetaData>("/api/meta", {
+        signal: typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(8000) : undefined,
+      });
+      if (state.meta !== meta) return;
+      if (!dateIsValid(next.today) || next.today < meta.today) throw new Error("服务器日期无效");
+    } catch {
+      if (state.meta !== meta) return;
+      retryAfter = performance.now() + 30_000;
+      dateSync = "failed";
+      if ($("#filter-form")) syncBoardActions();
+      return;
+    }
+    offset = (next.serverTime ?? Date.now()) - Date.now();
+    day = format.format(Date.now() + offset);
+    serverDay = next.today;
+    retryAfter = 0;
+    dateSync = "ready";
+    updateBusinessDay(next.today, next.lunar, true);
+  }
   function tick() {
     if (state.meta !== meta) return;
     void checkBusinessDay?.();
@@ -534,12 +548,12 @@ function showEntryDateStatus(input: HTMLInputElement, today: string) {
   pill?.setAttribute("title", off ? "不是今天，注意别记到别的日期" : "记录日期");
 }
 
-function updateBusinessDay(today: string, lunar?: MetaData["lunar"]) {
+function updateBusinessDay(today: string, lunar?: MetaData["lunar"], confirmed = false) {
   const meta = state.meta;
   if (!meta || !dateIsValid(today) || today < meta.today) return;
   const label = requiredElement<HTMLTimeElement>("#today-label");
   const prior = label.dateTime;
-  if (prior === today && (lunar === undefined || meta.lunar?.start === lunar?.start)) return;
+  if (!confirmed && prior === today && (lunar === undefined || meta.lunar?.start === lunar?.start)) return;
   meta.today = today;
   if (lunar !== undefined) meta.lunar = lunar;
   label.dateTime = today;
@@ -566,6 +580,12 @@ function updateBusinessDay(today: string, lunar?: MetaData["lunar"]) {
   if (!state.boardInitialized) return;
   const from = $<HTMLInputElement>("#f-from");
   const to = $<HTMLInputElement>("#f-to");
+  // 只采纳等待期间最后一次提交的快捷范围，保留用户在提交之后输入的新条件。
+  const requested = confirmed ? queuedFilters : null;
+  if (requested) {
+    state.filters = requested;
+    queuedFilters = null;
+  }
   const follow = from && to && from.value === state.filters.from && to.value === state.filters.to &&
     from.validity.valid && to.validity.valid;
   for (const filters of [state.filters, editOrigin?.filters]) {
@@ -575,7 +595,13 @@ function updateBusinessDay(today: string, lunar?: MetaData["lunar"]) {
     from.value = state.filters.from;
     to.value = state.filters.to;
   }
-  if (state.tab === "board") void loadDashboard();
+  if (state.tab !== "board") return;
+  if (usesBusinessDay(state.filters)) void loadDashboard();
+  else {
+    syncBoardActions();
+    const todayButton = $<HTMLButtonElement>('[data-page="today"]');
+    if (todayButton) todayButton.disabled = selectedDay === today;
+  }
 }
 
 /* ---------------------------------------------------------------- 标签页 */
@@ -1922,6 +1948,29 @@ function lunarStartDate() {
   return state.meta?.lunar?.start || "";
 }
 
+function usesBusinessDay(filters: Filters) {
+  return Boolean(filters.quick && filters.quick !== "all");
+}
+
+function submitBoardFilters(filters: Filters) {
+  if (usesBusinessDay(filters)) {
+    void checkBusinessDay?.(true);
+    if (dateSync !== "ready") {
+      queuedFilters = filters;
+      syncBoardActions();
+      return;
+    }
+  }
+  queuedFilters = null;
+  if (filters.quick) {
+    applyQuick(filters.quick, filters);
+    requiredElement<HTMLInputElement>("#f-from").value = filters.from;
+    requiredElement<HTMLInputElement>("#f-to").value = filters.to;
+  }
+  state.filters = filters;
+  void loadDashboard();
+}
+
 function applyQuick(quick: string, filters = state.filters) {
   const today = state.meta?.today;
   if (!today) return;
@@ -2005,6 +2054,10 @@ function renderBoard() {
             <button class="btn btn-ghost btn-sm" id="filter-reset" type="button" title="恢复默认时间范围并清除其他筛选">重置</button>
           </div>
           <p id="filter-status" class="filter-status" role="status" hidden>筛选条件已修改，请查询后再操作或导出。</p>
+          <div id="business-date-alert" role="status" hidden>
+            <span></span>
+            <button type="button" id="retry-business-date" class="btn btn-sm">重新核对日期</button>
+          </div>
         </form>
       </div>
 
@@ -2020,12 +2073,13 @@ function readFilters(): Filters {
   const from = $<HTMLInputElement>("#f-from")?.value || "";
   const to = $<HTMLInputElement>("#f-to")?.value || "";
   const scope = $<HTMLSelectElement>("#f-scope")?.value;
+  const selected = queuedFilters ?? state.filters;
   return {
     from, to, scope: isScope(scope) ? scope : "all",
     customer: $<HTMLSelectElement>("#f-customer")?.value || "",
     model: $<HTMLSelectElement>("#f-model")?.value || "",
     q: ($<HTMLInputElement>("#f-q")?.value || "").trim(),
-    quick: from === state.filters.from && to === state.filters.to ? state.filters.quick : "",
+    quick: from === selected.from && to === selected.to ? selected.quick : "",
   };
 }
 
@@ -2056,7 +2110,17 @@ function syncBoardActions() {
   const draft = readFilters();
   const dirty = filterParams(draft) !== filterParams() || !requiredElement<HTMLFormElement>("#filter-form").checkValidity();
   requiredElement("#filter-status").hidden = !dirty;
-  const disabled = dirty || !state.dashboard;
+  const waiting = dateSync !== "ready" && (queuedFilters !== null || usesBusinessDay(state.filters));
+  const alert = requiredElement("#business-date-alert");
+  alert.hidden = !waiting;
+  if (waiting) {
+    const failed = dateSync === "failed";
+    requiredElement("span", alert).textContent = failed
+      ? "暂时无法确认今天的日期。请重试，或手动选择起止日期再查询。"
+      : "正在核对服务器日期，确认后自动更新查询。";
+    requiredElement("#retry-business-date").hidden = !failed;
+  }
+  const disabled = dirty || !state.dashboard || waiting;
   requiredElement<HTMLButtonElement>("#export-btn").hidden = !allowedTab("entry");
   requiredElement<HTMLButtonElement>("#export-btn").disabled = disabled || !allowedTab("entry");
   for (const button of $$("#detail-table button")) {
@@ -2072,6 +2136,14 @@ function syncBoardActions() {
 
 async function loadDashboard() {
   if (state.tab !== "board" || !state.meta) return;
+  if (usesBusinessDay(state.filters)) {
+    void checkBusinessDay?.();
+    if (dateSync !== "ready") {
+      renderFilterSummary();
+      syncBoardActions();
+      return;
+    }
+  }
   const request = ++boardRequest;
   const scroll = restoreScroll;
   restoreScroll = null;
@@ -2560,6 +2632,10 @@ viewBoard.addEventListener("keydown", (event) => {
 });
 
 viewBoard.addEventListener("click", async (event) => {
+  if (closest(event.target, "#retry-business-date")) {
+    void checkBusinessDay?.(true);
+    return;
+  }
   if (closest(event.target, "#price-locate")) {
     const review = requiredElement<HTMLSelectElement>("#price-review");
     return locatePriceIssue(review, review.selectedIndex % (review.options.length - 1) + 1);
@@ -2607,11 +2683,7 @@ viewBoard.addEventListener("click", async (event) => {
       selectedDay = "";
       expandFilters(false);
     }
-    state.filters = readFilters();
-    applyQuick(quick || "lunarYear");
-    requiredElement<HTMLInputElement>("#f-from").value = state.filters.from;
-    requiredElement<HTMLInputElement>("#f-to").value = state.filters.to;
-    loadDashboard();
+    submitBoardFilters({ ...readFilters(), quick: quick || "lunarYear" });
     return;
   }
 
@@ -2639,6 +2711,7 @@ viewBoard.addEventListener("click", async (event) => {
   }
 
   if (closest(event.target, "#export-btn")) {
+    if (usesBusinessDay(state.filters)) void checkBusinessDay?.(true);
     if (!allowedTab("entry") || !syncBoardActions()) return;
     window.location.href = `/api/export.csv?${filterParams()}`;
     return;
@@ -2646,7 +2719,11 @@ viewBoard.addEventListener("click", async (event) => {
 
   const page = closest(event.target, "#day-nav button[data-page]")?.dataset.page;
   if (page) {
-    if (page === "today") return jumpToDay(state.meta?.today || "");
+    if (page === "today") {
+      void checkBusinessDay?.(true);
+      if (dateSync !== "ready") return toast("正在核对日期，请稍后再定位今天");
+      return jumpToDay(state.meta?.today || "");
+    }
     // 出车日按新到旧排列，“上一出车日”指更早的日期。
     state.page += page === "prev" ? 1 : -1;
     renderDetailTable();
@@ -2687,9 +2764,8 @@ viewBoard.addEventListener("submit", (event) => {
     $("#f-from")?.focus();
     return;
   }
-  state.filters = filters;
   expandFilters(false);
-  loadDashboard();
+  submitBoardFilters(filters);
 });
 
 /* ---------------------------------------------------------------- 配置页 */
